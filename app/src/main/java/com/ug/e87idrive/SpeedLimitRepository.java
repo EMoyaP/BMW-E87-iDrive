@@ -61,7 +61,7 @@ final class SpeedLimitRepository {
     /** A broad nearest-road match can pick a parallel carriageway. Prefer no limit over an
      * ambiguous one; this app is an aid, never a legal/realtime traffic-sign source. */
     private static final int MAX_MATCH_RADIUS_METERS = 90;
-    private static final int MIN_MATCH_RADIUS_METERS = 25;
+    private static final int MIN_MATCH_RADIUS_METERS = 6;
     /** Map matching remains deliberately lightweight for the RK3326. Direction is only used
      * while moving and continuity is a small tie-breaker, never a reason to retain an obsolete
      * limit after the vehicle has changed road. */
@@ -92,6 +92,12 @@ final class SpeedLimitRepository {
     /** The GPS listener may deliver up to two fixes per second. Local map work is throttled by
      * vehicle speed: parked fixes are reused, while motorway fixes are evaluated immediately. */
     private static final long PARKED_LOOKUP_INTERVAL_MS = 5_000L;
+    // A parked GNSS fix can drift across a narrow road-match boundary even when the car has not
+    // moved. Keep only an advisory from the same precise GPS cluster briefly; never carry a
+    // legal limit, and drop it immediately once movement or a different provider is observed.
+    private static final long PARKED_ADVISORY_GRACE_MS = 12_000L;
+    private static final float PARKED_ADVISORY_MAX_DISTANCE_METERS = 18f;
+    private static final float PARKED_ADVISORY_MAX_ACCURACY_METERS = 20f;
     private static final long MIN_REFRESH_INTERVAL_MS = 120_000L;
     /** One successful download per province per day avoids repeated Overpass traffic while the
      * local database remains current enough for this dashboard. */
@@ -121,15 +127,43 @@ final class SpeedLimitRepository {
     private volatile long lastAutomaticAttemptAt;
     private volatile String lastResult = "Base local · cargando provincias iniciales";
     private volatile String seedStatus = "Pendiente";
-    private volatile Match cachedMatch;
-    private volatile long cachedLookupAt;
-    private volatile double cachedLat;
-    private volatile double cachedLon;
+    // Publish the position and its result together. Independent volatile fields allowed the
+    // UI to combine a new timestamp/position with the previous road or a temporary null.
+    private volatile RoadLookup cachedLookup;
+    /** Last non-null road match.  The asynchronous worker can briefly publish a null result
+     * while the next GPS fix is being evaluated; the driving sign must not blink empty during
+     * that hand-off when the vehicle is still on the same nearby segment. */
+    private volatile RoadLookup latestMatchLookup;
+    private volatile ParkedAdvisory recentParkedAdvisory;
+    private Runnable lookupReadyListener;
     /**
      * A stationary match intentionally survives ordinary GNSS drift.  It must not, however,
      * delay the first real lookup after the vehicle starts moving away from an intersection.
      */
-    private volatile boolean cachedLookupWasParked;
+    private static final class RoadLookup {
+        final Match match;
+        final Location location;
+        final long atElapsed;
+        final boolean parked;
+        RoadLookup(Match match, Location location, boolean parked) {
+            this.match = match;
+            this.location = new Location(location);
+            this.parked = parked;
+            this.atElapsed = android.os.SystemClock.elapsedRealtime();
+        }
+    }
+    private static final class ParkedAdvisory {
+        final Match match;
+        final Location location;
+        final String provider;
+        final long atElapsed;
+        ParkedAdvisory(Match match, Location location) {
+            this.match = match;
+            this.location = new Location(location);
+            this.provider = location.getProvider();
+            this.atElapsed = android.os.SystemClock.elapsedRealtime();
+        }
+    }
     private volatile Double latestDerivedSpeedKmh;
     private volatile long latestDerivedSpeedAt;
     private volatile Location latestDerivedSpeedLocation;
@@ -152,6 +186,16 @@ final class SpeedLimitRepository {
     private volatile boolean seedImportRunning;
     private final Runnable seedReadyListener;
     private boolean networkCallbackRegistered;
+    private final java.util.concurrent.atomic.AtomicReference<Location> pendingLookup =
+            new java.util.concurrent.atomic.AtomicReference<>();
+    private final java.util.concurrent.atomic.AtomicBoolean lookupRunning =
+            new java.util.concurrent.atomic.AtomicBoolean();
+    private final java.util.concurrent.ExecutorService lookupWorker =
+            java.util.concurrent.Executors.newSingleThreadExecutor(runnable -> {
+                Thread thread = new Thread(runnable, "idrive-road-match");
+                thread.setDaemon(true);
+                return thread;
+            });
 
     private final ConnectivityManager.NetworkCallback networkCallback =
             new ConnectivityManager.NetworkCallback() {
@@ -202,7 +246,7 @@ final class SpeedLimitRepository {
             latestDerivedSpeedLocation = new Location(location);
         }
         lastLocation = new Location(location);
-        logLookupResult(location, lookup(location));
+        lookup(location);
         autoRefreshIfNeeded();
     }
 
@@ -225,9 +269,109 @@ final class SpeedLimitRepository {
 
     Match lookup(Location location) {
         if (location == null) return null;
-        // A provincial seed replacement owns SQLite in one long transaction. Never make the UI
-        // wait for that writer; the next GPS fix will query the completed database.
-        if (seedImportRunning) return cachedMatch;
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            RoadLookup previous = cachedLookup;
+            pendingLookup.set(new Location(location));
+            startPendingLookup();
+            // Read one coherent snapshot.  While the worker is refreshing a parked fix, keep
+            // the last nearby road visible instead of replacing it for one frame with
+            // "sin dato".  The old result is deliberately not retained for moving fixes or
+            // after a meaningful position/provider change.
+            if (reusableLookup(previous, location)) return previous.match;
+            return holdParkedLookupWhileRefreshing(previous, location)
+                    ? previous.match : null;
+        }
+        return lookupNow(location);
+    }
+
+    private boolean holdParkedLookupWhileRefreshing(RoadLookup previous, Location location) {
+        if (previous == null || previous.match == null || location == null
+                || (!previous.parked && effectiveSpeedKmh(location,
+                System.currentTimeMillis()) >= 3d) || !Float.isFinite(location.getAccuracy())
+                || location.getAccuracy() <= 0f || location.getAccuracy() > 10f
+                || previous.location == null) {
+            return false;
+        }
+        long age = android.os.SystemClock.elapsedRealtime() - previous.atElapsed;
+        if (age < 0L || age > 6_000L) return false;
+        double distance = previous.location.distanceTo(location);
+        double tolerance = Math.max(12d, Math.min(25d, location.getAccuracy() * 3d));
+        return Double.isFinite(distance) && distance <= tolerance;
+    }
+
+    void setLookupReadyListener(Runnable listener) { lookupReadyListener = listener; }
+
+    /**
+     * Returns the most recent non-null local road match when it is still safe to reuse it for
+     * the supplied precise GPS fix.  This is intentionally separate from {@link #lookup},
+     * whose main-thread contract may return null while the worker is refreshing SQLite.
+     */
+    Match recentCachedMatch(Location location) {
+        if (location == null || !location.hasAccuracy()
+                || location.getAccuracy() <= 0f || location.getAccuracy() > 25f) return null;
+        RoadLookup value = cachedLookup;
+        if (value == null || value.match == null) value = latestMatchLookup;
+        if (value == null || value.match == null || value.location == null) return null;
+        long age = android.os.SystemClock.elapsedRealtime() - value.atElapsed;
+        if (age < 0L || age > 8_000L
+                || !java.util.Objects.equals(value.location.getProvider(), location.getProvider())) {
+            return null;
+        }
+        double distance = value.location.distanceTo(location);
+        double tolerance = Math.max(35d, Math.min(90d, location.getAccuracy() * 5d));
+        return Double.isFinite(distance) && distance <= tolerance ? value.match : null;
+    }
+
+    private boolean reusableLookup(RoadLookup previous, Location location) {
+        if (previous == null) return false;
+        double speed = effectiveSpeedKmh(location, System.currentTimeMillis());
+        double bearingDelta = previous.location.hasBearing() && location.hasBearing()
+                ? Math.abs(((location.getBearing() - previous.location.getBearing() + 540d) % 360d) - 180d)
+                : 0d;
+        return canReuseLookup(android.os.SystemClock.elapsedRealtime() - previous.atElapsed,
+                previous.location.distanceTo(location), previous.parked, speed,
+                java.util.Objects.equals(previous.location.getProvider(), location.getProvider()),
+                location.hasAccuracy() ? location.getAccuracy() : Float.NaN, bearingDelta);
+    }
+
+    static boolean canReuseLookup(long ageMs, double movementMeters, boolean parked,
+                                  double speedKmh, boolean sameProvider, float accuracyMeters,
+                                  double bearingChangeDegrees) {
+        if (!sameProvider || !Float.isFinite(accuracyMeters) || accuracyMeters <= 0f
+                || accuracyMeters > MAX_ACCEPTED_GPS_ACCURACY_METERS || ageMs < 0L
+                || ageMs > (parked ? 6_000L : 2_000L)
+                || shouldReevaluateAfterDeparture(parked, speedKmh)) return false;
+        double tolerance = Math.min(12d, Math.max(3d, accuracyMeters * .75d));
+        return Double.isFinite(movementMeters) && movementMeters <= tolerance
+                && (speedKmh < 3d || Math.abs(bearingChangeDegrees) <= 35d);
+    }
+
+    private void startPendingLookup() {
+        if (lookupWorker.isShutdown()) return;
+        if (!lookupRunning.compareAndSet(false, true)) return;
+        lookupWorker.execute(() -> {
+            try {
+                Location next;
+                while ((next = pendingLookup.getAndSet(null)) != null) {
+                    RoadLookup before = cachedLookup;
+                    logLookupResult(next, lookupNow(next));
+                    if (before != cachedLookup) main.post(() -> {
+                        if (!lookupWorker.isShutdown() && lookupReadyListener != null)
+                            lookupReadyListener.run();
+                    });
+                }
+            } catch (RuntimeException error) {
+                AppSessionLog.event(TAG, "Consulta asíncrona fallida · " + error.getClass().getSimpleName());
+            } finally {
+                lookupRunning.set(false);
+                if (pendingLookup.get() != null) startPendingLookup();
+            }
+        });
+    }
+
+    private synchronized Match lookupNow(Location location) {
+        // WAL readers keep seeing the committed map while a seed or Git bundle is replaced.
+        // Do not suppress lookups here: the previous snapshot remains valid until commit.
         if (location.hasAccuracy() && location.getAccuracy() > MAX_ACCEPTED_GPS_ACCURACY_METERS) {
             return null;
         }
@@ -235,14 +379,12 @@ final class SpeedLimitRepository {
         Float bearing = reliableBearing(location, now);
         double speedKmh = effectiveSpeedKmh(location, now);
         long lookupInterval = lookupIntervalForSpeedKmh(speedKmh);
-        boolean leavingParkedMatch = shouldReevaluateAfterDeparture(cachedLookupWasParked,
-                speedKmh);
-        double stationaryTolerance = speedKmh < 3d
-                ? Math.max(10d, location.hasAccuracy() ? location.getAccuracy() : 0d) : 15d;
-        if (!leavingParkedMatch && now - cachedLookupAt < lookupInterval
-                && distanceMeters(cachedLat, cachedLon, location.getLatitude(), location.getLongitude())
-                < stationaryTolerance) {
-            return cachedMatch;
+        RoadLookup previous = cachedLookup;
+        boolean leavingParkedMatch = previous != null
+                && shouldReevaluateAfterDeparture(previous.parked, speedKmh);
+        if (reusableLookup(previous, location)
+                && android.os.SystemClock.elapsedRealtime() - previous.atElapsed < lookupInterval) {
+            return previous.match;
         }
         if (leavingParkedMatch) {
             AppSessionLog.event(TAG, "Salida desde parado · reevaluando vía con GPS/ruta");
@@ -260,23 +402,57 @@ final class SpeedLimitRepository {
         // If TomTom is unavailable, retain a nearby road-class recommendation as S-7 only.
         // Never turn a distant segment or an unconfirmed exact limit into a legal sign.
         if (result == null && raw == null) {
-            int advisoryRadius = Math.max(18, Math.min(35,
-                    location.hasAccuracy() ? Math.round(location.getAccuracy() * 1.25f) : 18));
+            int advisoryRadius = Math.min(35, matchRadius);
             result = database.nearestAdvisory(location.getLatitude(), location.getLongitude(),
                     advisoryRadius, bearing);
         }
         result = applyVerifiedAlicanteZonesFromDatabase(result, bearing);
         result = retainRecentExplicitRoadLimit(result, location, bearing, speedKmh, now);
         result = applyContextualAdvisory(result);
-        cachedLat = location.getLatitude();
-        cachedLon = location.getLongitude();
-        cachedLookupAt = now;
-        cachedMatch = result;
-        cachedLookupWasParked = speedKmh < 3d;
+        if (result != null && !result.exact && speedKmh < 3d
+                && location.hasAccuracy()
+                && location.getAccuracy() <= PARKED_ADVISORY_MAX_ACCURACY_METERS) {
+            recentParkedAdvisory = new ParkedAdvisory(result, location);
+        } else if (result != null && result.exact || speedKmh >= 3d) {
+            recentParkedAdvisory = null;
+        } else if (result == null) {
+            result = recentParkedAdvisory(location, speedKmh);
+        }
+        // A parked GNSS fix can briefly fall on the strict side of a geometry/junction
+        // boundary while the worker is refreshing. Preserve the last nearby road for this
+        // short window so the UI never flashes "sin límite" between two identical fixes.
+        if (result == null && holdParkedLookupWhileRefreshing(previous, location)) {
+            result = previous.match;
+        }
+        cachedLookup = new RoadLookup(result, location, speedKmh < 3d);
         if (result != null) {
+            latestMatchLookup = cachedLookup;
             lastMatchedOsmId = result.osmId;
         }
         return result;
+    }
+
+    private Match recentParkedAdvisory(Location location, double speedKmh) {
+        ParkedAdvisory previous = recentParkedAdvisory;
+        if (speedKmh >= 3d || previous == null || location == null
+                || !location.hasAccuracy()
+                || location.getAccuracy() > PARKED_ADVISORY_MAX_ACCURACY_METERS) {
+            if (speedKmh >= 3d) recentParkedAdvisory = null;
+            return null;
+        }
+        long age = android.os.SystemClock.elapsedRealtime() - previous.atElapsed;
+        if (age < 0L || age > PARKED_ADVISORY_GRACE_MS
+                || !java.util.Objects.equals(previous.provider, location.getProvider())
+                || previous.location.distanceTo(location) > PARKED_ADVISORY_MAX_DISTANCE_METERS) {
+            recentParkedAdvisory = null;
+            return null;
+        }
+        AppSessionLog.sampledEvent("parked-road-match-grace", TAG,
+                "Se conserva recomendación durante deriva GPS estacionaria · "
+                        + previous.match.limitKmh + " km/h · "
+                        + String.format(Locale.ROOT, "%.1f m", previous.location.distanceTo(location)),
+                15_000L);
+        return previous.match;
     }
 
     /**
@@ -392,17 +568,14 @@ final class SpeedLimitRepository {
         double previousScore = mapMatchScore(previous.distanceMeters, previous.exact,
                 previous.headingDifferenceDegrees, true);
         boolean clearlyBetter = rawScore + TRAJECTORY_SWITCH_ADVANTAGE_METERS < previousScore;
-        if (clearlyBetter && !raw.exact) {
-            pendingOsmId = null;
-            pendingOsmIdObservations = 0;
-            return raw;
-        }
+        // Even a geometrically better advisory road must repeat on the next fix before its
+        // name/class is published. A one-fix GNSS snap at a junction must not flash S-7/30.
         if (raw.osmId.equals(pendingOsmId)) pendingOsmIdObservations++;
         else {
             pendingOsmId = raw.osmId;
             pendingOsmIdObservations = 1;
         }
-        if (pendingOsmIdObservations >= 2) {
+        if (pendingOsmIdObservations >= 2 || clearlyBetter && raw.exact) {
             pendingOsmId = null;
             pendingOsmIdObservations = 0;
             return raw;
@@ -509,9 +682,15 @@ final class SpeedLimitRepository {
     }
 
     private static int matchRadiusFor(Location location) {
-        if (location == null || !location.hasAccuracy()) return MAX_MATCH_RADIUS_METERS;
+        return matchingRadiusMeters(location != null && location.hasAccuracy()
+                ? location.getAccuracy() : Float.NaN);
+    }
+
+    static int matchingRadiusMeters(float accuracyMeters) {
+        if (!Float.isFinite(accuracyMeters) || accuracyMeters <= 0f) return MIN_MATCH_RADIUS_METERS;
+        // Five metres allow for OSM centreline/cartographic offset, not another street.
         return Math.max(MIN_MATCH_RADIUS_METERS, Math.min(MAX_MATCH_RADIUS_METERS,
-                Math.round(location.getAccuracy() * 2f)));
+                (int) Math.ceil(5d + accuracyMeters * 2d)));
     }
 
     /** Logs the matching decision without coordinates, so an exported session explains a blank sign. */
@@ -717,12 +896,12 @@ final class SpeedLimitRepository {
 
     void close() {
         stop();
-        // Startup seed import and provincial refreshes hold this lock for their complete
-        // SQLite transaction. Waiting here prevents onDestroy() from closing the handle
-        // underneath endTransaction(), which otherwise crashes the process.
-        synchronized (databaseLock) {
-            database.close();
-        }
+        pendingLookup.set(null);
+        lookupWorker.shutdown();
+        // Database.shared() is process-wide and is also used by update jobs, map workers and
+        // repositories created by a later Activity instance. Closing it here races with queued
+        // GPS/map callbacks and can produce "connection pool has been closed" during lookup.
+        // Android releases this one shared helper when the app process exits.
     }
 
     private void autoRefreshIfNeeded() {
@@ -814,7 +993,8 @@ final class SpeedLimitRepository {
             } finally {
                 db.endTransaction();
             }
-            cachedLookupAt = 0L;
+            cachedLookup = null;
+            recentParkedAdvisory = null;
             SharedPreferences.Editor editor = updatePreferences.edit();
             for (Province province : SUPPORTED_PROVINCES) {
                 editor.putLong(successPreference(province.code),
@@ -902,7 +1082,8 @@ final class SpeedLimitRepository {
                     seedStatus = imported + " tramos importados";
                     lastResult = imported + " tramos iniciales · cinco provincias";
                     AppSessionLog.event(TAG, "Semillas locales listas · " + lastResult);
-                    cachedLookupAt = 0L;
+                    cachedLookup = null;
+                    recentParkedAdvisory = null;
                 } else {
                     seedStatus = "Base local existente";
                 }
@@ -986,7 +1167,8 @@ final class SpeedLimitRepository {
                     int rows = imported.requireComplete(province.label);
                     reader.verify(expected, province.label, rows);
                     db.setTransactionSuccessful();
-                    cachedLookupAt = 0L;
+                    cachedLookup = null;
+                    recentParkedAdvisory = null;
                     return rows;
                 } finally {
                     db.endTransaction();
@@ -1133,7 +1315,8 @@ final class SpeedLimitRepository {
             } finally {
                 db.endTransaction();
             }
-            cachedLookupAt = 0L;
+            cachedLookup = null;
+            recentParkedAdvisory = null;
             return imported;
         }
     }
@@ -1197,8 +1380,13 @@ final class SpeedLimitRepository {
         void verify(SeedManifest expected, String province, long actualRows) throws IOException {
             if (expected == null) throw new IOException("Manifiesto ausente: " + province);
             String actual = hex(digest.digest());
-            if (expected.rows <= 0 || expected.rows != actualRows || !expected.sha256.equals(actual)) {
-                throw new IOException("Huella de semilla no válida: " + province);
+            if (expected.rows <= 0 || expected.rows != actualRows) {
+                throw new IOException("Recuento de semilla distinto: " + province + " · esperado="
+                        + expected.rows + " · leído=" + actualRows);
+            }
+            if (!expected.sha256.equals(actual)) {
+                throw new IOException("SHA-256 de semilla distinto: " + province + " · esperado="
+                        + expected.sha256 + " · leído=" + actual);
             }
         }
 
@@ -1659,7 +1847,10 @@ final class SpeedLimitRepository {
         private static final int VERSION = 9;
         private static volatile Database sharedInstance;
 
-        Database(Context context) { super(context, NAME, null, VERSION); }
+        Database(Context context) {
+            super(context, NAME, null, VERSION);
+            setWriteAheadLoggingEnabled(true);
+        }
 
         /**
          * Activities and durable update jobs can construct repositories at the same time.
@@ -1984,9 +2175,22 @@ final class SpeedLimitRepository {
                     String.valueOf(longitude + lonDelta), String.valueOf(longitude - lonDelta)
             };
             ArrayList<OfflineRoadMapView.Road> result = new ArrayList<>();
-            String order = "CASE lower(road_class) WHEN 'motorway' THEN 0 "
-                    + "WHEN 'trunk' THEN 1 WHEN 'primary' THEN 2 WHEN 'secondary' THEN 3 "
-                    + "WHEN 'tertiary' THEN 4 ELSE 5 END";
+            // Rank geometry whose bounding box is closest to the fix before road class. Without
+            // this, dense city grids can fill the row cap with distant motorway/primary records
+            // and omit the local streets the renderer needs around the vehicle.
+            double longitudeScale = Math.max(.1d, Math.cos(Math.toRadians(latitude)));
+            String order = String.format(Locale.US,
+                    "CASE WHEN min_lat = 0 AND max_lat = 0 AND min_lon = 0 AND max_lon = 0 "
+                            + "THEN 999999 ELSE "
+                            + "(CASE WHEN %.8f < min_lat THEN min_lat - %.8f "
+                            + "WHEN %.8f > max_lat THEN %.8f - max_lat ELSE 0 END) + "
+                            + "(CASE WHEN %.8f < min_lon THEN min_lon - %.8f "
+                            + "WHEN %.8f > max_lon THEN %.8f - max_lon ELSE 0 END) * %.8f END, "
+                            + "CASE lower(road_class) WHEN 'motorway' THEN 0 "
+                            + "WHEN 'trunk' THEN 1 WHEN 'primary' THEN 2 WHEN 'secondary' THEN 3 "
+                            + "WHEN 'tertiary' THEN 4 ELSE 5 END",
+                    latitude, latitude, latitude, latitude,
+                    longitude, longitude, longitude, longitude, longitudeScale);
             try (Cursor cursor = db.query("speed_limits",
                     new String[]{"osm_id", "maxspeed", "geometry", "record_kind",
                             "road_class", "road_ref", "road_name"}, selection, args, null, null, order,

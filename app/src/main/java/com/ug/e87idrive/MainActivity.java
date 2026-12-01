@@ -59,6 +59,8 @@ import java.util.concurrent.Executors;
 @SuppressLint("SetTextI18n") // This fixed Spanish automotive UI is intentionally assembled in code.
 public class MainActivity extends Activity {
     private static final int REQUEST_USB_DIAGNOSTIC_DIRECTORY = 301;
+    private static final double LOW_RANGE_PROMPT_THRESHOLD_KM = 150d;
+    private static final long LOW_RANGE_STATION_WAIT_MS = 8_000L;
     private static final String KEY_DEBUG_SPEED_LIMIT_TRANSITIONS =
             "debug_speed_limit_transitions";
     private int BG, PANEL, PANEL2, ACCENT, BLUE, TEXT, MUTED, LINE;
@@ -75,6 +77,8 @@ public class MainActivity extends Activity {
     private final DrivingContext drivingContext = new DrivingContext();
     private DrivingDashboardView drivingOverlay;
     private HeaderBrandView headerBrand;
+    private RadioMediaBridge mediaBridge;
+    private Bitmap currentMediaArtwork;
     private TextView modeShortcut;
     private Boolean manualDrivingOverride;
     private SpeedLimitView drivingSign;
@@ -115,6 +119,12 @@ public class MainActivity extends Activity {
     private UsbDiagnosticRecorder usbDiagnostics;
     private UsbDebugWizardDialog activeUsbWizard;
     private String lastCorrelationReport = "";
+    private String bridgeMediaTitle = "", bridgeMediaArtist = "", bridgeMediaAlbum = "";
+    private String homeTrackSignature;
+    private boolean bridgeMediaPlaying;
+    private long bridgeMediaDurationMs, bridgeMediaPositionMs, bridgeMediaCapturedAt;
+    private ProgressBar homeMediaProgress;
+    private TextView homeMediaTime, homeMediaState;
     private boolean foreground;
     private boolean usbCaptureRunning;
     private boolean startUsbCaptureAfterPicker;
@@ -131,21 +141,46 @@ public class MainActivity extends Activity {
     private Location lastMapRoadCenter;
     private long lastMapRoadRequestAt;
     private long mapRoadRequestSequence;
+    private boolean mapLoadRunning;
+    private Location pendingMapLocation;
+    // Geometry is immutable between bundle installs. Keep a local window ahead of the car.
+    private java.util.List<OfflineRoadMapView.Road> cachedMapRoads = java.util.Collections.emptyList();
+    private Location cachedMapCenter;
+    private long cachedMapAt;
+    private volatile boolean mapGeometryInvalidated;
     /** Signature of the last effective speed-limit state written to the opt-in debug log. */
     private String lastSpeedLimitTransitionSignature = "";
     private String lastSpeedLimitTransitionLabel = "sin dato";
+    /** Last nearby map match used to bridge one asynchronous lookup gap while parked. */
+    private SpeedLimitRepository.Match lastDisplayedSpeedLimitMatch;
+    private Location lastDisplayedSpeedLimitLocation;
+    private long lastDisplayedSpeedLimitAt;
     private Button speedLimitDebugButton;
     private boolean interruptedUpdateChecked;
+    private boolean lowRangePromptShownThisLaunch;
+    private boolean lowRangeStationWaitScheduled;
+    private AlertDialog lowRangeDialog;
+    private final Runnable lowRangePromptTimeout = () -> {
+        lowRangeStationWaitScheduled = false;
+        maybeShowLowRangePrompt(true);
+    };
     private final Runnable automaticUpdateUiRefresh = new Runnable() {
         @Override public void run() {
             refreshAutomaticUpdateProgress();
             if (foreground) handler.postDelayed(this, 800L);
         }
     };
+    /** Gives the asynchronous local road matcher one independent UI frame after a GPS fix. */
+    private final Runnable delayedSpeedLimitUiRefresh = () -> {
+        if (!foreground || isFinishing() || isDestroyed()) return;
+        refreshSpeedLimitWidget();
+        refreshRadarWidget();
+    };
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         AppSessionLog.event("APP", "MainActivity creada");
+        AppSessionLog.event("SEMILLAS DGT", BundledSeedProvenance.summary(this));
         hideUi();
         vehiclePreferences = getSharedPreferences("vehicle", MODE_PRIVATE);
         uiPreferences = getSharedPreferences("ui", MODE_PRIVATE);
@@ -165,6 +200,7 @@ public class MainActivity extends Activity {
                     fuelStations.getRadiusKm());
         }
         speedLimits = new SpeedLimitRepository(this, () -> {
+            mapGeometryInvalidated = true;
             // A GPS fix can arrive before the provincial SQLite seed finishes. Refresh the
             // visual map once its transaction commits, even if the vehicle is stationary.
             Location current = gps == null ? null : gps.getLastLocation();
@@ -177,6 +213,18 @@ public class MainActivity extends Activity {
             scheduleVehicleRefresh();
         }));
         speedResolver = new SpeedResolutionCoordinator(speedLimits, dgtSpeeds, tomTomRoadData);
+        speedLimits.setLookupReadyListener(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            // The GPS callback already coalesces a vehicle refresh. If the worker finishes
+            // after that 150 ms frame was queued, scheduleVehicleRefresh() would be ignored
+            // and the freshly resolved limit would never reach the sign. Refresh this small
+            // visual slice independently when the asynchronous lookup publishes its result.
+            handler.post(() -> {
+                if (!foreground || isFinishing() || isDestroyed()) return;
+                refreshSpeedLimitWidget();
+                refreshRadarWidget();
+            });
+        });
         whereAmI = new WhereAmIProvider(this, label -> runOnUiThread(() -> {
             if (drivingOverlay != null) drivingOverlay.whereAmI(label);
         }));
@@ -192,8 +240,12 @@ public class MainActivity extends Activity {
                 dgtSpeeds, invive);
         bluetoothState = new BluetoothDeviceProvider(this, this::refreshPhoneWidget);
         gps = new GpsSpeedProvider(this, (location, kmh) -> runOnUiThread(() -> {
+            // Location callbacks can already be queued when Android destroys this Activity.
+            // Do not let one touch repositories that are stopping with the old screen.
+            if (isFinishing() || isDestroyed()) return;
             LastKnownLocationStore.save(getApplicationContext(), location);
             drivingContext.position(location, kmh);
+            if (mediaBridge != null) mediaBridge.updateLocationStatus(location);
             long nowElapsed = android.os.SystemClock.elapsedRealtime();
             long fixMs = location.getElapsedRealtimeNanos() / 1_000_000L;
             if (fixMs <= 0L || fixMs > nowElapsed + 1_000L) fixMs = nowElapsed;
@@ -211,6 +263,11 @@ public class MainActivity extends Activity {
             }
             fuelStations.onLocation(location);
             speedLimits.onLocation(location, kmh);
+            // The road lookup runs off the main thread and can finish after the coalesced
+            // vehicle refresh. Give the sign a second frame so the driving overlay cannot
+            // remain blank simply because the first frame raced the SQLite lookup.
+            handler.removeCallbacks(delayedSpeedLimitUiRefresh);
+            handler.postDelayed(delayedSpeedLimitUiRefresh, 1_000L);
             radars.onLocation(location);
             trafficIncidents.onLocation(location);
             tomTomRoadData.onLocation(location, kmh);
@@ -228,6 +285,42 @@ public class MainActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        if (mediaBridge == null) mediaBridge = new RadioMediaBridge();
+        mediaBridge.start(getApplicationContext(), data -> {
+            if ("location".equals(data.optString("type"))) {
+                if (gps != null && foreground) gps.acceptPhoneLocation(data);
+                return;
+            }
+            if (bridgeMediaCapturedAt == 0L || android.os.SystemClock.elapsedRealtime()
+                    - bridgeMediaCapturedAt > 15_000L) toast("Teléfono conectado · Bridge multimedia detectado");
+            String title = data.optString("title", "").trim();
+            String artist = data.optString("artist", "").trim();
+            String album = data.optString("album", "").trim();
+            if (data.has("artJpeg")) {
+                String art = data.optString("artJpeg", "");
+                currentMediaArtwork = null;
+                if (!art.isEmpty()) {
+                    try {
+                        byte[] image = android.util.Base64.decode(art, android.util.Base64.DEFAULT);
+                        currentMediaArtwork = BitmapFactory.decodeByteArray(image, 0, image.length);
+                    } catch (Exception ignored) { }
+                }
+            }
+            if (title.isEmpty()) { title = ""; artist = ""; album = ""; currentMediaArtwork = null; }
+            bridgeMediaTitle = title;
+            bridgeMediaArtist = artist;
+            bridgeMediaAlbum = album;
+            bridgeMediaPlaying = data.optBoolean("playing", false);
+            bridgeMediaDurationMs = Math.max(0L, data.optLong("durationMs", 0L));
+            bridgeMediaPositionMs = Math.max(0L, data.optLong("positionMs", 0L));
+            bridgeMediaCapturedAt = android.os.SystemClock.elapsedRealtime();
+            // Keep the BMW logo on the home screen; the recovered player card occupies
+            // the six shortcut cells below, as originally requested.
+            if (headerBrand != null) headerBrand.setTrack(null, null, null);
+            if (drivingOverlay != null) drivingOverlay.mediaTrack(title, artist, album, currentMediaArtwork);
+            if (drivingOverlay != null) drivingOverlay.mediaPlaying(bridgeMediaPlaying);
+            refreshQuick();
+        });
         AppSessionLog.event("APP", "Sesión visible; iniciando proveedores pasivos");
         foreground = true;
         checkRemovableUsb();
@@ -266,6 +359,8 @@ public class MainActivity extends Activity {
     @Override protected void onPause() {
         AppSessionLog.event("APP", "Sesión en segundo plano; deteniendo sondeos periódicos");
         foreground = false;
+        if (mediaBridge != null) mediaBridge.stop();
+        mediaBridge = null;
         handler.removeCallbacks(automaticUpdateUiRefresh);
         gps.stop();
         bluetoothState.stop();
@@ -406,6 +501,10 @@ public class MainActivity extends Activity {
         root.addView(statusBar, statusParams);
         automaticUpdatePanel = buildAutomaticUpdatePanel();
         drivingOverlay = new DrivingDashboardView(this);
+        drivingOverlay.setMediaCommandListener(command -> {
+            if (mediaBridge == null || !mediaBridge.enqueueMediaCommand(command))
+                toast("Bridge multimedia no disponible");
+        });
         drivingSign = new SpeedLimitView(this, TEXT, Color.rgb(225, 38, 38), MUTED);
         drivingSign.aura = true;
         drivingRadar = new RadarNoticeView(this, TEXT, BLUE, MUTED);
@@ -434,7 +533,7 @@ public class MainActivity extends Activity {
                 drivingMenu);
         drivingOverlay.setVisibility(View.GONE);
         screen.addView(drivingOverlay, frameLp(-1, -1, Gravity.CENTER));
-        modeShortcut = txt("⇄", 20, TEXT, true);
+        modeShortcut = txt("⇄", 23, TEXT, true);
         modeShortcut.setGravity(Gravity.CENTER);
         modeShortcut.setBackground(slotBg());
         modeShortcut.setContentDescription("Cambiar entre reposo y modo conducción");
@@ -445,8 +544,8 @@ public class MainActivity extends Activity {
             modeShortcut.setContentDescription(drivingViewActive
                     ? "Volver a pantalla de reposo" : "Abrir modo conducción");
         });
-        FrameLayout.LayoutParams modeParams = frameLp(dp(38), dp(38), Gravity.TOP | Gravity.END);
-        modeParams.setMargins(0, dp(10), dp(72), 0);
+        FrameLayout.LayoutParams modeParams = frameLp(dp(52), dp(52), Gravity.TOP | Gravity.END);
+        modeParams.setMargins(0, dp(10), dp(80), 0);
         screen.addView(modeShortcut, modeParams);
     }
 
@@ -673,13 +772,13 @@ public class MainActivity extends Activity {
         addLowerCard(lower, fuelWidget(), 1.15f, true, false);
         addLowerCard(lower, mainCard("RADIO", "radio"), 1, false, false);
         addLowerCard(lower, mainCard("ANDROID AUTO", "auto"), .82f, false, false);
-        addLowerCard(lower, mainCard("TELÉFONO / BLUETOOTH", "phone"), .88f, false, false);
         quickGrid = new GridLayout(this);
         quickGrid.setColumnCount(3);
         quickGrid.setRowCount(2);
         quickGrid.setBackground(cardBg());
         quickGrid.setPadding(dp(5), dp(5), dp(5), dp(5));
-        addLowerCard(lower, quickGrid, 1.32f, false, true);
+        // One player spans the former phone card and the shortcut/player region.
+        addLowerCard(lower, quickGrid, 2.20f, false, true);
         return lower;
     }
 
@@ -739,6 +838,7 @@ public class MainActivity extends Activity {
             fuelRefresh.setText(snapshot.loading ? "…" : "↻");
             fuelRefresh.setTextColor(snapshot.loading ? ACCENT : BLUE);
         }
+        maybeShowLowRangePrompt(false);
     }
 
     private void refreshFuelNow() {
@@ -811,6 +911,137 @@ public class MainActivity extends Activity {
             AppSessionLog.event("NAVEGACIÓN", "No hay aplicación local capaz de abrir el destino");
             toast("No hay una aplicación de mapas disponible");
         }
+    }
+
+    private void maybeShowLowRangePrompt(boolean waitExpired) {
+        if (!foreground || lowRangePromptShownThisLaunch || lowRangeDialog != null
+                || vehicleData == null || fuelStations == null) return;
+
+        VehicleValue<?> range = vehicleData.get(VehicleField.RANGE);
+        if (!range.isAvailable() || !(range.value() instanceof Number)) return;
+        double remainingKm = ((Number) range.value()).doubleValue();
+        if (!Double.isFinite(remainingKm) || remainingKm < 0d) return;
+        if (remainingKm >= LOW_RANGE_PROMPT_THRESHOLD_KM) {
+            handler.removeCallbacks(lowRangePromptTimeout);
+            lowRangeStationWaitScheduled = false;
+            return;
+        }
+
+        FuelStationProvider.Snapshot snapshot = fuelStations.getSnapshot();
+        boolean hasAnyStation = snapshot != null
+                && (isUsableFuelStation(snapshot.cheapest) || isUsableFuelStation(snapshot.nearest));
+        if (!hasAnyStation && !waitExpired) {
+            if (!lowRangeStationWaitScheduled) {
+                lowRangeStationWaitScheduled = true;
+                handler.postDelayed(lowRangePromptTimeout, LOW_RANGE_STATION_WAIT_MS);
+            }
+            return;
+        }
+        handler.removeCallbacks(lowRangePromptTimeout);
+        lowRangeStationWaitScheduled = false;
+        showLowRangePrompt(remainingKm, snapshot);
+    }
+
+    private boolean isUsableFuelStation(FuelStationProvider.Station station) {
+        return station != null && Double.isFinite(station.latitude) && Double.isFinite(station.longitude)
+                && station.latitude >= -90d && station.latitude <= 90d
+                && station.longitude >= -180d && station.longitude <= 180d
+                && Double.isFinite(station.price) && station.price > 0d
+                && Double.isFinite(station.distanceKm) && station.distanceKm >= 0d;
+    }
+
+    private void showLowRangePrompt(double remainingKm, FuelStationProvider.Snapshot snapshot) {
+        if (!foreground || lowRangePromptShownThisLaunch || isFinishing() || isDestroyed()) return;
+        lowRangePromptShownThisLaunch = true;
+
+        LinearLayout content = vertical();
+        content.setPadding(dp(18), dp(8), dp(18), dp(10));
+        TextView warning = txt("TE QUEDAN MENOS DE 150 KM DE AUTONOMÍA", 25, ACCENT, true);
+        warning.setGravity(Gravity.CENTER);
+        warning.setMaxLines(2);
+        content.addView(warning, lp(-1, dp(74)));
+        TextView question = txt(String.format(new Locale("es", "ES"),
+                "Autonomía actual: %.0f km\n¿A qué gasolinera deseas ir?", remainingKm), 20, TEXT, true);
+        question.setGravity(Gravity.CENTER);
+        content.addView(question, lp(-1, dp(68)));
+
+        FuelStationProvider.Station cheapest = snapshot == null ? null : snapshot.cheapest;
+        FuelStationProvider.Station nearest = snapshot == null ? null : snapshot.nearest;
+        String fuelLabel = snapshot == null || snapshot.fuelLabel == null
+                ? "DIÉSEL" : snapshot.fuelLabel.toUpperCase(new Locale("es", "ES"));
+        Button cheapestButton = lowRangeStationButton("MÁS BARATA · " + fuelLabel,
+                cheapest, Color.rgb(62, 196, 119));
+        Button nearestButton = lowRangeStationButton("MÁS CERCANA · " + fuelLabel, nearest, BLUE);
+        content.addView(cheapestButton, lp(-1, 0, 1));
+        View gap = new View(this);
+        content.addView(gap, lp(1, dp(8)));
+        content.addView(nearestButton, lp(-1, 0, 1));
+
+        if (!isUsableFuelStation(cheapest) && !isUsableFuelStation(nearest)) {
+            TextView unavailable = txt("No hay ubicación o precios de gasolineras disponibles ahora.",
+                    15, MUTED, false);
+            unavailable.setGravity(Gravity.CENTER);
+            content.addView(unavailable, lp(-1, dp(42)));
+        }
+
+        Button cancel = dialogButton("CANCELAR");
+        cancel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 19);
+        cancel.setTextColor(TEXT);
+        cancel.setMinHeight(dp(58));
+        cancel.setBackground(lowRangeButtonBackground(MUTED));
+        content.addView(cancel, lp(-1, dp(60)));
+
+        AlertDialog dialog = new AlertDialog.Builder(this).setView(content).create();
+        lowRangeDialog = dialog;
+        cancel.setOnClickListener(v -> dialog.dismiss());
+        cheapestButton.setOnClickListener(v -> {
+            if (!isUsableFuelStation(cheapest)) return;
+            dialog.dismiss();
+            openStationInMaps(cheapest);
+        });
+        nearestButton.setOnClickListener(v -> {
+            if (!isUsableFuelStation(nearest)) return;
+            dialog.dismiss();
+            openStationInMaps(nearest);
+        });
+        dialog.setOnDismissListener(ignored -> lowRangeDialog = null);
+        showSized(dialog, .72f, .82f);
+        AppSessionLog.event("AUTONOMÍA", String.format(Locale.ROOT,
+                "Aviso bajo umbral: %.0f km · barata=%s · cercana=%s", remainingKm,
+                isUsableFuelStation(cheapest) ? cheapest.brand : "no disponible",
+                isUsableFuelStation(nearest) ? nearest.brand : "no disponible"));
+    }
+
+    private Button lowRangeStationButton(String label, FuelStationProvider.Station station, int tone) {
+        Button button = dialogButton("");
+        button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
+        button.setTextColor(TEXT);
+        button.setPadding(dp(12), dp(8), dp(12), dp(8));
+        button.setMinHeight(dp(104));
+        if (!isUsableFuelStation(station)) {
+            button.setText(label + "\nSin datos disponibles");
+            button.setTextColor(MUTED);
+            button.setEnabled(false);
+            button.setBackground(lowRangeButtonBackground(MUTED));
+            return button;
+        }
+        Locale spanish = new Locale("es", "ES");
+        String name = station.brand == null || station.brand.trim().isEmpty()
+                ? "Gasolinera" : station.brand.trim();
+        button.setText(String.format(spanish, "%s\n%s\n%.3f €/L · %.1f km",
+                label, name, station.price, station.distanceKm));
+        button.setContentDescription(String.format(spanish, "%s, %s, %.3f euros por litro, %.1f kilómetros",
+                label, name, station.price, station.distanceKm));
+        button.setBackground(lowRangeButtonBackground(tone));
+        return button;
+    }
+
+    private GradientDrawable lowRangeButtonBackground(int tone) {
+        GradientDrawable background = new GradientDrawable();
+        background.setColor(Color.rgb(7, 20, 32));
+        background.setCornerRadius(dp(12));
+        background.setStroke(dp(2), tone);
+        return background;
     }
 
     private void addLowerCard(LinearLayout row, View card, float weight, boolean first, boolean last) {
@@ -1011,40 +1242,107 @@ public class MainActivity extends Activity {
 
     private void refreshQuick() {
         if (quickGrid == null) return;
+        if (bridgeMediaCapturedAt > 0L && android.os.SystemClock.elapsedRealtime()
+                - bridgeMediaCapturedAt > 20_000L) {
+            bridgeMediaCapturedAt = 0L;
+            bridgeMediaTitle = "";
+            currentMediaArtwork = null;
+            if (drivingOverlay != null) drivingOverlay.mediaTrack(null, null, null, null);
+            AppSessionLog.event("MULTIMEDIA", "Bridge sin respuesta durante 20 segundos");
+        }
+        renderBridgeMediaCard();
+    }
+
+    /** Recovered home player card, fed by the phone's local media bridge. */
+    private void renderBridgeMediaCard() {
+        boolean hasTrack = bridgeMediaTitle != null && !bridgeMediaTitle.trim().isEmpty();
+        String signature = bridgeMediaTitle + "\u0000" + bridgeMediaArtist + "\u0000"
+                + bridgeMediaAlbum + "\u0000"
+                + (currentMediaArtwork == null ? -1 : currentMediaArtwork.getGenerationId());
+        if (signature.equals(homeTrackSignature) && homeMediaProgress != null) {
+            updateBridgeMediaProgress();
+            if (homeMediaState != null) homeMediaState.setText(!hasTrack ? "ESPERANDO REPRODUCCIÓN"
+                    : bridgeMediaPlaying ? "REPRODUCIENDO" : "EN PAUSA");
+            return;
+        }
+        homeTrackSignature = signature;
         quickGrid.removeAllViews();
-        for (int i = 0; i < 6; i++) {
-            String key = "quick_" + i;
-            String pkg = apps.getPackage(key);
-            LinearLayout slot = vertical();
-            slot.setGravity(Gravity.CENTER);
-            slot.setBackground(slotBg());
-            View icon;
-            if (pkg == null || apps.icon(pkg) == null) {
-                TextView plus = txt(pkg == null ? "+" : "▣", pkg == null ? 27 : 20, pkg == null ? ACCENT : BLUE, true);
-                plus.setGravity(Gravity.CENTER);
-                icon = plus;
-            } else {
-                ImageView appIcon = new ImageView(this);
-                appIcon.setImageDrawable(apps.icon(pkg));
-                appIcon.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-                appIcon.setPadding(dp(4), dp(4), dp(4), dp(4));
-                icon = appIcon;
-            }
-            TextView label = txt(pkg == null ? "Añadir" : apps.label(pkg), 9, TEXT, false);
-            label.setGravity(Gravity.CENTER);
-            label.setMaxLines(1);
-            slot.addView(icon, lp(-1, 0, 1));
-            slot.addView(label, lp(-1, dp(26)));
-            if (pkg == null) slot.setOnClickListener(v -> appPicker(key, "Acceso rápido"));
-            else slot.setOnClickListener(v -> launchKey(key));
-            slot.setOnLongClickListener(v -> { quickOptions(key, apps.getPackage(key)); return true; });
-            GridLayout.LayoutParams params = new GridLayout.LayoutParams();
-            params.width = 0;
-            params.height = 0;
-            params.columnSpec = GridLayout.spec(i % 3, 1, 1f);
-            params.rowSpec = GridLayout.spec(i / 3, 1, 1f);
-            params.setMargins(dp(2), dp(2), dp(2), dp(2));
-            quickGrid.addView(slot, params);
+        LinearLayout panel = card();
+        panel.setOrientation(LinearLayout.HORIZONTAL);
+        panel.setGravity(Gravity.CENTER_VERTICAL);
+        panel.setPadding(dp(8), dp(8), dp(10), dp(8));
+        ImageView artwork = new ImageView(this);
+        artwork.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        if (currentMediaArtwork != null && !currentMediaArtwork.isRecycled()) {
+            artwork.setImageBitmap(currentMediaArtwork);
+        } else {
+            artwork.setImageResource(R.drawable.ic_menu_media);
+            artwork.setColorFilter(Color.rgb(90, 170, 225));
+            artwork.setPadding(dp(12), dp(12), dp(12), dp(12));
+        }
+        artwork.setBackground(slotBg());
+        artwork.setContentDescription("Carátula del álbum");
+        panel.addView(artwork, lp(dp(144), dp(144)));
+
+        LinearLayout details = vertical();
+        details.setGravity(Gravity.CENTER_VERTICAL);
+        details.setPadding(dp(12), 0, 0, 0);
+        TextView title = txt(hasTrack ? bridgeMediaTitle : "Sin reproducción", 24, TEXT, true);
+        title.setMaxLines(2); title.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        TextView artist = txt(!hasTrack ? "MÚSICA" : bridgeMediaArtist.isEmpty()
+                ? "Artista no publicado" : bridgeMediaArtist, 20, BLUE, true);
+        artist.setSingleLine(true); artist.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        String albumText = !hasTrack ? "Conecta el teléfono y reproduce música"
+                : bridgeMediaAlbum.isEmpty() ? "" : bridgeMediaAlbum;
+        TextView album = txt(albumText, 14, MUTED, false);
+        album.setSingleLine(true); album.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        details.addView(artist, lp(-1, dp(27)));
+        details.addView(title, lp(-1, dp(60)));
+        details.addView(album, lp(-1, dp(22)));
+
+        LinearLayout progressRow = horizontal();
+        progressRow.setGravity(Gravity.CENTER_VERTICAL);
+        homeMediaProgress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        homeMediaProgress.setMax(1000);
+        homeMediaProgress.setProgressTintList(android.content.res.ColorStateList.valueOf(BLUE));
+        homeMediaProgress.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(Color.rgb(36, 54, 68)));
+        progressRow.addView(homeMediaProgress, lp(0, dp(7), 1));
+        homeMediaTime = txt("—", 14, TEXT, true);
+        homeMediaTime.setGravity(Gravity.RIGHT | Gravity.CENTER_VERTICAL);
+        progressRow.addView(homeMediaTime, lp(dp(68), dp(24)));
+        details.addView(progressRow, lp(-1, dp(24)));
+        updateBridgeMediaProgress();
+
+        LinearLayout status = horizontal();
+        status.setGravity(Gravity.CENTER_VERTICAL);
+        homeMediaState = txt(!hasTrack ? "ESPERANDO REPRODUCCIÓN"
+                : bridgeMediaPlaying ? "REPRODUCIENDO" : "EN PAUSA", 12, BLUE, true);
+        status.addView(homeMediaState, lp(0, dp(18), 1));
+        details.addView(status, lp(-1, dp(19)));
+
+        panel.addView(details, lp(0, -1, 1));
+        panel.setContentDescription(hasTrack ? "Reproduciendo " + bridgeMediaTitle + " · " + bridgeMediaArtist
+                + (bridgeMediaAlbum.isEmpty() ? "" : " · " + bridgeMediaAlbum) : "Reproductor sin música");
+        panel.setOnClickListener(v -> launchRole("media"));
+        GridLayout.LayoutParams params = new GridLayout.LayoutParams();
+        params.width = 0; params.height = 0;
+        params.columnSpec = GridLayout.spec(0, 3, 1f);
+        params.rowSpec = GridLayout.spec(0, 2, 1f);
+        params.setMargins(dp(2), dp(2), dp(2), dp(2));
+        quickGrid.addView(panel, params);
+    }
+
+    private void updateBridgeMediaProgress() {
+        long position = bridgeMediaPositionMs;
+        if (bridgeMediaPlaying) position += Math.max(0L,
+                android.os.SystemClock.elapsedRealtime() - bridgeMediaCapturedAt);
+        if (homeMediaProgress != null) homeMediaProgress.setProgress(bridgeMediaDurationMs > 0
+                ? (int) Math.min(1000d, (double) position * 1000d / bridgeMediaDurationMs) : 0);
+        if (homeMediaTime != null) {
+            long seconds = bridgeMediaDurationMs > 0 ? Math.max(0L,
+                    (bridgeMediaDurationMs - Math.min(position, bridgeMediaDurationMs) + 999L) / 1000L) : -1L;
+            homeMediaTime.setText(seconds < 0 ? "—" : String.format(Locale.ROOT,
+                    "−%d:%02d", seconds / 60, seconds % 60));
         }
     }
 
@@ -1067,6 +1365,7 @@ public class MainActivity extends Activity {
             }
         }
         refreshBoardSummaryRows();
+        maybeShowLowRangePrompt(false);
         if (speedLimitView != null) {
             // GPS supplies position and speed, not the legal limit of the current road.
             // Until a map source publishes maxspeed, keep the sign visibly unavailable.
@@ -1097,18 +1396,41 @@ public class MainActivity extends Activity {
     }
 
     private void requestMapRoads(Location location, boolean force) {
-        if (location == null || speedLimits == null) return;
+        if (location == null || speedLimits == null || isDestroyed() || mapExecutor.isShutdown()) return;
         long now = android.os.SystemClock.elapsedRealtime();
         if (!force && lastMapRoadCenter != null && lastMapRoadCenter.distanceTo(location) < 160f
                 && now - lastMapRoadRequestAt < 3_000L) return;
+        if (mapLoadRunning) {
+            pendingMapLocation = new Location(location);
+            return;
+        }
         lastMapRoadCenter = new Location(location);
         lastMapRoadRequestAt = now;
         final long request = ++mapRoadRequestSequence;
         final Location copy = new Location(location);
+        final SpeedLimitRepository.Match mapRoad = drivingContext.snapshot().road;
+        mapLoadRunning = true;
         mapExecutor.execute(() -> {
-            java.util.List<OfflineRoadMapView.Road> roads = speedLimits.nearbyMapRoads(copy);
+          final long startedAt = android.os.SystemClock.elapsedRealtime();
+          try {
+            boolean reload = mapGeometryInvalidated || cachedMapCenter == null
+                    || cachedMapCenter.distanceTo(copy) > 300f
+                    || startedAt - cachedMapAt > 60_000L;
+            if (reload) {
+                mapGeometryInvalidated = false;
+                java.util.List<OfflineRoadMapView.Road> loaded = speedLimits.nearbyMapRoads(copy);
+                // An empty/transient read must not erase a still relevant visible window.
+                if (!loaded.isEmpty() || cachedMapCenter == null
+                        || cachedMapCenter.distanceTo(copy) > 500f) {
+                    cachedMapRoads = loaded;
+                    cachedMapCenter = new Location(copy);
+                }
+                cachedMapAt = startedAt;
+                AppSessionLog.event("MAPA", "Ventana local · vías=" + loaded.size()
+                        + " · consulta_ms=" + (android.os.SystemClock.elapsedRealtime() - startedAt));
+            }
+            final java.util.List<OfflineRoadMapView.Road> roads = cachedMapRoads;
             java.util.List<OfflineRoadMapView.Radar> mapRadars = radars.nearbyMapRadars(copy);
-            SpeedLimitRepository.Match mapRoad = speedLimits.lookup(copy);
             java.util.List<OfflineRoadMapView.Incident> mapIncidents =
                     trafficIncidents.mapIncidents(copy,
                             mapRoad == null ? "" : mapRoad.roadRef,
@@ -1149,6 +1471,16 @@ public class MainActivity extends Activity {
                 drivingOverlay.contextualFuelStation(contextual, fuelLabel,
                         contextual != null && contextual.id.equals(cheapestId), stalePrice);
             });
+          } catch (RuntimeException error) {
+            AppSessionLog.event("MAPA", "Carga local fallida · " + error.getClass().getSimpleName());
+          } finally {
+            runOnUiThread(() -> {
+                mapLoadRunning = false;
+                Location next = pendingMapLocation;
+                pendingMapLocation = null;
+                if (next != null && foreground && !isDestroyed()) requestMapRoads(next, true);
+            });
+          }
         });
     }
 
@@ -1158,6 +1490,16 @@ public class MainActivity extends Activity {
         Location currentLocation = context.location != null ? context.location : gps.getLastLocation();
         SpeedResolutionCoordinator.Result resolved = speedResolver.resolve(currentLocation);
         SpeedLimitRepository.Match match = resolved.match;
+        if (match == null && canKeepDisplayedSpeedLimit(currentLocation)) {
+            match = lastDisplayedSpeedLimitMatch;
+            resolved = new SpeedResolutionCoordinator.Result(match, false, false,
+                    "GRACIA_UI_LECTURA_ASINCRONA");
+        } else if (match != null) {
+            lastDisplayedSpeedLimitMatch = match;
+            lastDisplayedSpeedLimitLocation = currentLocation == null
+                    ? null : new Location(currentLocation);
+            lastDisplayedSpeedLimitAt = android.os.SystemClock.elapsedRealtime();
+        }
         RadarRepository.Alert radarFallback = activeRadarAlert;
         boolean radarRoadConfirmed = radarFallback != null
                 && radarFallback.trajectoryConfirmed
@@ -1246,6 +1588,21 @@ public class MainActivity extends Activity {
         }
     }
 
+    private boolean canKeepDisplayedSpeedLimit(Location currentLocation) {
+        if (lastDisplayedSpeedLimitMatch == null || lastDisplayedSpeedLimitLocation == null
+                || currentLocation == null || !currentLocation.hasAccuracy()
+                || currentLocation.getAccuracy() > 10f) return false;
+        double speedKmh = currentLocation.hasSpeed()
+                ? Math.max(0d, currentLocation.getSpeed() * 3.6d) : 0d;
+        long age = android.os.SystemClock.elapsedRealtime() - lastDisplayedSpeedLimitAt;
+        if (age < 0L || age > 15_000L) return false;
+        double distance = lastDisplayedSpeedLimitLocation.distanceTo(currentLocation);
+        double tolerance = speedKmh >= 3d
+                ? Math.max(20d, Math.min(40d, currentLocation.getAccuracy() * 5d))
+                : Math.max(15d, Math.min(30d, currentLocation.getAccuracy() * 3d));
+        return Double.isFinite(distance) && distance <= tolerance;
+    }
+
     private static boolean radarRoadMatches(String radarRoad, SpeedLimitRepository.Match road) {
         if (road == null) return true;
         String radarCode = roadCodeForComparison(radarRoad);
@@ -1280,8 +1637,11 @@ public class MainActivity extends Activity {
                 : match.exact ? "OSM" : "OSM_RECOMENDADA";
         String roadRef = match == null ? "" : safeDebugValue(match.roadRef);
         String roadName = match == null ? "" : safeDebugValue(match.roadName);
-        String signature = match == null ? "SIN_DATO"
-                : source + "|" + match.limitKmh + "|" + roadRef + "|" + roadName;
+        String resolutionReason = resolved == null ? "RESOLUCIÓN_NO_DISPONIBLE"
+                : safeDebugValue(resolved.reason);
+        String signature = match == null ? "SIN_DATO|" + resolutionReason
+                : source + "|" + match.limitKmh + "|" + roadRef + "|" + roadName
+                + "|" + resolutionReason;
         if (signature.equals(lastSpeedLimitTransitionSignature)) return;
 
         String currentLabel = match == null ? "sin límite"
@@ -1292,7 +1652,9 @@ public class MainActivity extends Activity {
         StringBuilder event = new StringBuilder(420);
         event.append("CAMBIO DE LÍMITE")
                 .append(" · anterior=").append(lastSpeedLimitTransitionLabel)
-                .append(" · nuevo=").append(currentLabel);
+                .append(" · nuevo=").append(currentLabel)
+                .append(" · motivo_resolución=")
+                .append(resolutionReason.isEmpty() ? "sin detalle" : resolutionReason);
         if (location == null) {
             event.append(" · ubicación=sin GPS");
         } else {
@@ -1312,7 +1674,21 @@ public class MainActivity extends Activity {
             }
         }
         if (match != null) {
+            event.append(match.exact ? " · naturaleza=límite explícito"
+                    : " · naturaleza=recomendación");
+            event.append(String.format(Locale.ROOT, " · distancia_coincidencia=%.1f m",
+                    match.distanceMeters));
             event.append(String.format(Locale.ROOT, " · distancia_vía=%.1f m", match.distanceMeters));
+            if (match.updatedAt > 0L) {
+                event.append(" · fecha_dato_epoch_ms=").append(match.updatedAt);
+            }
+            if (match.roadClass != null && !match.roadClass.trim().isEmpty()) {
+                event.append(" · clase_vía=").append(safeDebugValue(match.roadClass));
+            }
+            if (!Double.isNaN(match.alongMeters)) {
+                event.append(String.format(Locale.ROOT, " · posición_en_tramo=%.1f m",
+                        match.alongMeters));
+            }
             if (!roadName.isEmpty()) event.append(" · nombre_vía=").append(roadName);
             if (!roadRef.isEmpty()) event.append(" · ref_vía=").append(roadRef);
             if (match.osmId != null && !match.osmId.isEmpty()) {
@@ -1542,6 +1918,11 @@ public class MainActivity extends Activity {
         root.animate().cancel();
         if (enabled) {
             refreshVehicle();
+            // Entering the enlarged dashboard can race the next asynchronous map lookup. Keep
+            // the last nearby result on the enlarged sign during that transition; a subsequent
+            // precise fix replaces it, while the short expiry prevents an old road from living
+            // indefinitely when the phone GPS disconnects.
+            reapplyLastDisplayedSpeedLimitToDrivingView();
             drivingOverlay.setVisibility(View.VISIBLE);
             drivingOverlay.setAlpha(0f);
             drivingOverlay.setScaleX(1.06f);
@@ -1561,6 +1942,15 @@ public class MainActivity extends Activity {
         }
         AppSessionLog.event("UI CONDUCCIÓN", enabled ? "Vista ampliada · movimiento GPS confirmado"
                 : "Vista habitual · 30 segundos detenido con GPS válido");
+    }
+
+    private void reapplyLastDisplayedSpeedLimitToDrivingView() {
+        if (drivingOverlay == null || lastDisplayedSpeedLimitMatch == null) return;
+        long age = android.os.SystemClock.elapsedRealtime() - lastDisplayedSpeedLimitAt;
+        if (age < 0L || age > 30_000L) return;
+        SpeedLimitRepository.Match match = lastDisplayedSpeedLimitMatch;
+        if (drivingSign != null) drivingSign.setLimit(match.limitKmh, match.exact);
+        drivingOverlay.road(match.limitKmh, match.exact, false);
     }
 
     private void chooseSpeedLimitProvince() {
@@ -2105,13 +2495,13 @@ public class MainActivity extends Activity {
                 refreshRadarWidget();
             }
 
-            @Override public void complete() {
+            @Override public void complete(boolean success, String summary) {
                 if (speedLimitRefresh != null) {
                     speedLimitRefresh.setEnabled(true);
                     speedLimitRefresh.setText("↻");
                 }
                 completeBackgroundUpdate();
-                progress.complete();
+                progress.complete(success, summary);
             }
         };
     }
@@ -2205,9 +2595,12 @@ public class MainActivity extends Activity {
             overallLabel.setText(completed + "/" + labels.length + " completadas");
         }
 
-        void complete() {
+        void complete(boolean success, String summary) {
             overall.setProgress(100);
-            overallLabel.setText(hasWarnings ? "Terminada con avisos · revisa las filas" : "Actualización terminada · OK");
+            hasWarnings |= !success;
+            String state = hasWarnings ? "Terminada con avisos" : "Actualización terminada · OK";
+            overallLabel.setText(summary == null || summary.trim().isEmpty()
+                    ? state : state + " · " + summary);
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(true);
         }
 
@@ -3233,6 +3626,7 @@ public class MainActivity extends Activity {
                             .format(now).toUpperCase(new Locale("es", "ES")));
                 }
                 if (foreground) {
+                    if (bridgeMediaCapturedAt > 0L) refreshQuick();
                     checkRemovableUsb();
                     refreshRadioWidget();
                     if (whereAmI != null && gps != null && gps.getLastLocation() == null) {
@@ -3474,15 +3868,17 @@ public class MainActivity extends Activity {
         private final Rect source = new Rect(16, 23, 590, 114);
         private final Rect destination = new Rect();
         private String trackTitle, trackArtist;
+        private Bitmap trackArtwork;
 
         HeaderBrandView(Context context) {
             super(context);
             bitmap = BitmapFactory.decodeResource(context.getResources(), R.drawable.bmw_idrive_header_reference);
         }
 
-        void setTrack(String title, String artist) {
-            trackTitle = title;
-            trackArtist = artist;
+        void setTrack(String title, String artist, Bitmap artwork) {
+            trackTitle = title == null || title.trim().isEmpty() ? null : title;
+            trackArtist = trackTitle == null ? null : artist;
+            trackArtwork = trackTitle == null ? null : artwork;
             setContentDescription(title == null ? "BMW iDrive" : "Reproduciendo " + title
                     + (artist == null || artist.isEmpty() ? "" : " · " + artist));
             invalidate();
@@ -3501,17 +3897,24 @@ public class MainActivity extends Activity {
                 paint.setStrokeWidth(Math.max(1f, height * .018f));
                 canvas.drawLine(width * .03f, height * .91f, width * .97f, height * .91f, paint);
                 paint.setColor(Color.rgb(242, 246, 250));
+                if (trackArtwork != null && !trackArtwork.isRecycled()) {
+                    paint.setColor(Color.WHITE);
+                    RectF artRect = new RectF(6, 5, height - 6, height - 5);
+                    canvas.drawBitmap(trackArtwork, null, artRect, paint);
+                }
                 paint.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
                 float titleSize = Math.min(height * .36f, width * .065f);
                 paint.setTextSize(titleSize);
-                String title = fitText(trackTitle, width * .92f, titleSize, paint);
+                float textLeft = trackArtwork == null ? width * .05f : height + 8;
+                float textWidth = width - textLeft - width * .04f;
+                String title = fitText(trackTitle, textWidth, titleSize, paint);
                 paint.setTextAlign(Paint.Align.CENTER);
-                canvas.drawText(title, width / 2f, height * .52f, paint);
+                canvas.drawText(title, textLeft + textWidth / 2f, height * .52f, paint);
                 if (trackArtist != null && !trackArtist.trim().isEmpty()) {
                     paint.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
                     paint.setTextSize(height * .19f);
-                    canvas.drawText(fitText(trackArtist, width * .90f, height * .19f, paint),
-                            width / 2f, height * .77f, paint);
+                    canvas.drawText(fitText(trackArtist, textWidth, height * .19f, paint),
+                            textLeft + textWidth / 2f, height * .77f, paint);
                 }
                 return;
             }

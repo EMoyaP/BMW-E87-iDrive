@@ -27,6 +27,8 @@
     <!-- Required by the integrated package/component diagnostic on this sideloaded head unit. -->
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"
         tools:ignore="QueryAllPackagesPermission"/>
+    <!-- The RK3326 Jancar CAN service protects CanPopWind with this OEM permission. -->
+    <uses-permission android:name="com.jancar.permission.BIND_CANBUS"/>
 
     <queries>
         <package android:name="com.google.android.apps.maps"/>
@@ -69,7 +71,7 @@
 
         <provider
             android:name=".DiagnosticFileProvider"
-            android:authorities="com.ug.e87idrive.diagnostic"
+            android:authorities="${applicationId}.diagnostic"
             android:exported="false"
             android:grantUriPermissions="true"/>
     </application>

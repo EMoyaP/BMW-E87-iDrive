@@ -206,7 +206,7 @@ final class WhereAmIProvider implements AutoCloseable {
     static String offlineLabel(SpeedLimitRepository.Match match) {
         if (match == null) return "Esperando identificación de la vía";
         String province = SpeedLimitRepository.provinceLabel(match.province);
-        if ("AUTO".equalsIgnoreCase(province)) province = "";
+        if ("AUTO".equalsIgnoreCase(match.province)) province = "";
         String road = preferredRoad(match);
         if (province.isEmpty() && road.isEmpty()) return "Vía sin identificar";
         if (province.isEmpty()) return road;

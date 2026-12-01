@@ -11,6 +11,8 @@ def dgtInviveAssetDir = layout.buildDirectory.dir('generated/dgtInviveAssets')
 def dgtInviveAsset = dgtInviveAssetDir.map { it.file('e87_dgt_invive_spain.xml') }
 def dgtSpeedAssetDir = layout.buildDirectory.dir('generated/dgtSpeedAssets')
 def dgtSpeedAsset = dgtSpeedAssetDir.map { it.file('e87_dgt_speed_limits_spain.xml') }
+def seedManifestAssetDir = layout.buildDirectory.dir('generated/seedManifestAssets')
+def seedManifestAsset = seedManifestAssetDir.map { it.file('e87_seed_manifest.json') }
 
 def validateXmlSeed = { File output, String marker, String label ->
     if (output.length() < 1024) throw new GradleException("Respuesta DGT ${label} vacía")
@@ -86,6 +88,46 @@ tasks.register('prepareDgtSpeedSeed') {
     }
 }
 
+// Keep provenance beside the APK data so field logs can distinguish a fresh network seed from
+// the intentionally supported offline fallback. The hash describes the exact packaged bytes.
+tasks.register('prepareSeedManifest') {
+    dependsOn(tasks.named('prepareDgtRadarSeed'), tasks.named('prepareDgtInviveSeed'),
+            tasks.named('prepareDgtSpeedSeed'))
+    outputs.file(seedManifestAsset)
+    // The source tasks deliberately fetch fresh DGT snapshots on every build. Recompute the
+    // provenance manifest every time too, otherwise Gradle can package hashes from yesterday.
+    outputs.upToDateWhen { false }
+    doLast {
+        def digest = { File file ->
+            def bytes = java.security.MessageDigest.getInstance('SHA-256').digest(file.bytes)
+            bytes.collect { String.format('%02x', it & 0xff) }.join()
+        }
+        def feeds = [
+                [key: 'dgt_radars', generated: dgtRadarAsset.get().asFile,
+                 fallback: file('src/main/assets/e87_dgt_radars_alicante.tsv'),
+                 url: 'https://nap.dgt.es/datex2/dgt/PredefinedLocationsPublication/radares/content.xml'],
+                [key: 'dgt_invive', generated: dgtInviveAsset.get().asFile,
+                 fallback: file('src/main/assets/e87_dgt_invive_alicante.tsv'),
+                 url: 'https://nap.dgt.es/datex2/dgt/PredefinedLocationsPublication/tramos_invive/content.xml'],
+                [key: 'dgt_speed_limits', generated: dgtSpeedAsset.get().asFile,
+                 fallback: file('src/main/assets/e87_dgt_speed_limits_weekly_seed.tsv'),
+                 url: 'https://nap.dgt.es/tnits/limitesVelocidad.xml']
+        ].collect { feed ->
+            File packaged = feed.generated.isFile() ? feed.generated : feed.fallback
+            if (!packaged.isFile()) throw new GradleException("Falta semilla DGT: ${feed.key}")
+            [name: feed.key, mode: feed.generated.isFile() ? 'network' : 'fallback',
+             source: feed.url, packagedFile: packaged.name, bytes: packaged.length(),
+             sha256: digest(packaged)]
+        }
+        def manifest = [schema: 'e87-seed-provenance-v1',
+                        packagedAtUtc: new Date().format("yyyy-MM-dd'T'HH:mm:ss'Z'", TimeZone.getTimeZone('UTC')),
+                        feeds: feeds]
+        File output = seedManifestAsset.get().asFile
+        output.parentFile.mkdirs()
+        output.setText(groovy.json.JsonOutput.prettyPrint(groovy.json.JsonOutput.toJson(manifest)), 'UTF-8')
+    }
+}
+
 android {
     namespace 'com.ug.e87idrive'
     compileSdk 35
@@ -94,8 +136,8 @@ android {
         applicationId "com.ug.e87idrive"
         minSdk 23
         targetSdk 35
-        versionCode 105
-        versionName "2.0.25"
+        versionCode 117
+        versionName "2.0.37"
         buildConfigField "String", "TOMTOM_API_KEY", "\"${tomTomBundledKeyJava}\""
     }
 
@@ -123,12 +165,12 @@ android {
         main.assets.srcDir(dgtRadarAssetDir)
         main.assets.srcDir(dgtInviveAssetDir)
         main.assets.srcDir(dgtSpeedAssetDir)
+        main.assets.srcDir(seedManifestAssetDir)
     }
 }
 
 tasks.named('preBuild').configure {
-    dependsOn(tasks.named('prepareDgtRadarSeed'), tasks.named('prepareDgtInviveSeed'),
-            tasks.named('prepareDgtSpeedSeed'))
+    dependsOn(tasks.named('prepareSeedManifest'))
 }
 
 dependencies {

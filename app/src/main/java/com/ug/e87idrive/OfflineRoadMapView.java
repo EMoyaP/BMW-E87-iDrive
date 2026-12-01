@@ -178,6 +178,10 @@ final class OfflineRoadMapView extends View {
     private final Paint vehiclePaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
     private final Paint vehicleHaloPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
     private final Path path = new Path();
+    // Reused because road labels are recomputed on frequent GPS invalidations.
+    private final ArrayList<RoadLabelCandidate> roadLabelCandidates = new ArrayList<>();
+    private final HashSet<String> shownRoadLabels = new HashSet<>();
+    private final ArrayList<RectF> occupiedRoadLabelBounds = new ArrayList<>();
     private final Bitmap vehicleMarker;
     private final Bitmap vehicleAlpha;
     private final SharedPreferences mapPreferences;
@@ -207,6 +211,7 @@ final class OfflineRoadMapView extends View {
     private String currentRoadName = "";
     private long lastFixAt;
     private float zoomScale;
+    private boolean renderOriginDirty = true;
 
     OfflineRoadMapView(Context context) {
         super(context);
@@ -220,7 +225,9 @@ final class OfflineRoadMapView extends View {
     }
 
     void setRoads(List<Road> value) {
+        if (value == roads) return;
         roads = value == null ? Collections.emptyList() : value;
+        renderOriginDirty = true;
         roadConnections.clear();
         incidentRoadPaths.clear();
         if (currentRoadName.isEmpty()) updateCurrentRoadName();
@@ -272,8 +279,10 @@ final class OfflineRoadMapView extends View {
     void setCurrentRoad(String osmId, String roadRef, String roadName, double roadBearing,
                         Float vehicleBearing) {
         String nextRoadId = osmId == null ? "" : osmId;
-        if (!nextRoadId.equals(currentRoadId)) incidentRoadPaths.clear();
+        boolean roadChanged = !nextRoadId.equals(currentRoadId);
+        if (roadChanged) incidentRoadPaths.clear();
         currentRoadId = nextRoadId;
+        renderOriginDirty |= roadChanged;
         currentRoadRef = roadRef == null ? "" : roadRef;
         currentRoadName = roadName == null ? "" : roadName.trim();
         if (currentRoadName.isEmpty()) updateCurrentRoadName();
@@ -302,6 +311,7 @@ final class OfflineRoadMapView extends View {
 
     /** Updates the camera. A known heading remains valid at a brief stop so north never jumps. */
     void setLocation(Location location, Double speedKmh) {
+        renderOriginDirty = true;
         if (location == null) {
             hasLocation = false;
             moving = false;
@@ -358,7 +368,10 @@ final class OfflineRoadMapView extends View {
         if (width <= 0 || height <= 0) return;
 
         if (hasFreshLocation()) {
-            updateRenderOrigin();
+            if (renderOriginDirty) {
+                updateRenderOrigin();
+                renderOriginDirty = false;
+            }
             drawRoads(canvas, width, height);
             drawTrafficFlows(canvas, width, height);
             drawIncidents(canvas, width, height);
@@ -418,7 +431,8 @@ final class OfflineRoadMapView extends View {
             }
         }
 
-        double tolerance = Math.max(12d, Math.min(35d, locationAccuracyMeters * 2d));
+        double tolerance = Math.min(35d,
+                SpeedLimitRepository.matchingRadiusMeters(locationAccuracyMeters));
         // The matched speed way may exist in SQLite but be absent from this visual window, or
         // its clipped geometry may not reach the current fix. In either case, fall back to the
         // nearest heading-compatible road actually drawn on the map. Without the distance check
@@ -559,7 +573,8 @@ final class OfflineRoadMapView extends View {
                 android.graphics.Typeface.NORMAL));
         labelPaint.setTextAlign(Paint.Align.CENTER);
         labelPaint.setShadowLayer(2.6f, 0f, 0f, Color.BLACK);
-        ArrayList<RoadLabelCandidate> candidates = new ArrayList<>();
+        ArrayList<RoadLabelCandidate> candidates = roadLabelCandidates;
+        candidates.clear();
         for (Road road : roads) {
             // The current road is already shown in the fixed header. Avoid drawing a long name
             // underneath the vehicle where the marker could cover the middle of the text.
@@ -579,9 +594,10 @@ final class OfflineRoadMapView extends View {
             int priorityOrder = Integer.compare(left.priority, right.priority);
             return priorityOrder != 0 ? priorityOrder : Float.compare(left.score, right.score);
         });
-        Set<String> shownLabels = new HashSet<>();
-        ArrayList<RectF> occupied = roadLabelExclusions(width, height, pixelsPerMeter,
-                metersPerDegreeLon);
+        Set<String> shownLabels = shownRoadLabels;
+        shownLabels.clear();
+        ArrayList<RectF> occupied = occupiedRoadLabelBounds;
+        roadLabelExclusions(width, height, pixelsPerMeter, metersPerDegreeLon, occupied);
         int labels = 0;
         for (RoadLabelCandidate candidate : candidates) {
             if (labels >= 5 || shownLabels.contains(candidate.text)
@@ -856,9 +872,9 @@ final class OfflineRoadMapView extends View {
         canvas.restore();
     }
 
-    private ArrayList<RectF> roadLabelExclusions(int width, int height, float pixelsPerMeter,
-                                                  float metersPerDegreeLon) {
-        ArrayList<RectF> occupied = new ArrayList<>();
+    private void roadLabelExclusions(int width, int height, float pixelsPerMeter,
+                                     float metersPerDegreeLon, ArrayList<RectF> occupied) {
+        occupied.clear();
         // Vehicle, zoom controls and Android Auto shortcut are fixed UI elements.
         float anchorX = vehicleAnchorX(width);
         float anchorY = vehicleAnchorY(height);
@@ -883,7 +899,6 @@ final class OfflineRoadMapView extends View {
             occupied.add(new RectF(point[0] - 18f, point[1] - 24f,
                     point[0] + 18f, point[1] + 15f));
         }
-        return occupied;
     }
 
     private RoadLabelCandidate createRoadLabelCandidate(String text, Road road, int priority,
@@ -1305,11 +1320,14 @@ final class OfflineRoadMapView extends View {
         labelPaint.setTypeface(android.graphics.Typeface.create("sans-serif", android.graphics.Typeface.BOLD));
         labelPaint.setTextSize(17f);
         labelPaint.setColor(Color.rgb(166, 201, 223));
-        canvas.drawText("MAPA OSM · OFFLINE", width / 2f, height / 2f - 8f, labelPaint);
+        canvas.drawText("CARTOGRAFÍA OSM · OFFLINE", width / 2f, height / 2f - 8f, labelPaint);
         labelPaint.setTypeface(android.graphics.Typeface.create("sans-serif", android.graphics.Typeface.NORMAL));
         labelPaint.setTextSize(12f);
         labelPaint.setColor(Color.rgb(126, 156, 177));
-        canvas.drawText("Esperando posición GPS", width / 2f, height / 2f + 16f, labelPaint);
+        String state = !hasLocation ? "Esperando posición GPS"
+                : "GPS SIN SEÑAL · última posición hace "
+                + Math.max(1L, (System.currentTimeMillis() - lastFixAt) / 1_000L) + " s";
+        canvas.drawText(state, width / 2f, height / 2f + 16f, labelPaint);
     }
 
     static float normalize(float value) {

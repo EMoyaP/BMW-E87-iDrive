@@ -31,6 +31,7 @@ final class DrivingDashboardView extends FrameLayout {
     private final Shader bandShader = new LinearGradient(0, 60, 0, 530,
             new int[]{Color.rgb(4,22,37),Color.rgb(2,13,24),Color.rgb(5,32,51)}, null, Shader.TileMode.CLAMP);
     private final OfflineRoadMapView map;
+    private final android.widget.TextClock currentTime;
     private final Bitmap brand;
     private final Rect brandSource = new Rect(88,88,424,424);
     private final RectF brandDestination = new RectF(541,31,601,91);
@@ -39,6 +40,12 @@ final class DrivingDashboardView extends FrameLayout {
             new int[]{Color.TRANSPARENT,Color.rgb(81,151,196),Color.TRANSPARENT},
             new float[]{0,.5f,1},Shader.TileMode.CLAMP);
     private Double speed;
+    private String mediaTitle, mediaArtist, mediaAlbum;
+    private Bitmap mediaArtwork;
+    private final android.widget.LinearLayout mediaControls;
+    private android.widget.ImageButton playPause;
+    interface MediaCommandListener { void onCommand(String command); }
+    private MediaCommandListener mediaCommand;
     private Integer limit;
     private Integer cameraLimit;
     void radarLimit(Integer value) { cameraLimit = value; invalidate(); }
@@ -63,6 +70,22 @@ final class DrivingDashboardView extends FrameLayout {
         setClickable(true);
         map = new OfflineRoadMapView(context);
         addView(map);
+        currentTime = new android.widget.TextClock(context);
+        currentTime.setFormat24Hour("HH:mm");
+        currentTime.setFormat12Hour("h:mm a");
+        currentTime.setTextColor(MUTED);
+        currentTime.setTextSize(25f);
+        currentTime.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        currentTime.setGravity(android.view.Gravity.CENTER_VERTICAL | android.view.Gravity.LEFT);
+        currentTime.setContentDescription("Hora actual");
+        addView(currentTime);
+        mediaControls = new android.widget.LinearLayout(context);
+        mediaControls.setGravity(android.view.Gravity.CENTER);
+        addMediaButton(context, android.R.drawable.ic_media_previous, "Canción anterior", "previous");
+        playPause = addMediaButton(context, android.R.drawable.ic_media_play, "Reproducir", "toggle");
+        addMediaButton(context, android.R.drawable.ic_media_next, "Canción siguiente", "next");
+        mediaControls.setVisibility(GONE);
+        addView(mediaControls);
         whereAmIPanel = new FrameLayout(context);
         whereAmIPanel.setClickable(true);
         whereAmIPanel.setFocusable(true);
@@ -126,6 +149,34 @@ final class DrivingDashboardView extends FrameLayout {
     void readings(Double speed, String range, String consumption, String temperature) {
         this.speed = speed; this.range = range; this.consumption = consumption; this.temperature = temperature;
         invalidate();
+    }
+
+    void mediaTrack(String title, String artist, String album, Bitmap artwork) {
+        mediaTitle = title == null || title.trim().isEmpty() ? null : title.trim();
+        mediaArtist = mediaTitle == null ? null : artist;
+        mediaAlbum = mediaTitle == null ? null : album;
+        mediaArtwork = mediaTitle == null ? null : artwork;
+        mediaControls.setVisibility(mediaTitle == null ? GONE : VISIBLE);
+        invalidate();
+    }
+
+    private android.widget.ImageButton addMediaButton(Context context, int icon, String label, String command) {
+        android.widget.ImageButton button = new android.widget.ImageButton(context);
+        button.setImageResource(icon); button.setColorFilter(WHITE);
+        button.setContentDescription(label); button.setPadding(12, 12, 12, 12);
+        GradientDrawable background = new GradientDrawable();
+        background.setColor(Color.rgb(5, 19, 30)); background.setCornerRadius(10f);
+        background.setStroke(1, Color.rgb(40, 76, 101)); button.setBackground(background);
+        android.widget.LinearLayout.LayoutParams params = new android.widget.LinearLayout.LayoutParams(0, -1, 1f);
+        params.setMargins(3, 2, 3, 2); mediaControls.addView(button, params);
+        button.setOnClickListener(v -> { if (mediaCommand != null) mediaCommand.onCommand(command); });
+        return button;
+    }
+
+    void setMediaCommandListener(MediaCommandListener listener) { mediaCommand = listener; }
+    void mediaPlaying(boolean playing) {
+        playPause.setImageResource(playing ? android.R.drawable.ic_media_pause : android.R.drawable.ic_media_play);
+        playPause.setContentDescription(playing ? "Pausar" : "Reproducir");
     }
 
     void mapLocation(android.location.Location location, Double speedKmh) {
@@ -274,8 +325,10 @@ final class DrivingDashboardView extends FrameLayout {
 
     @Override protected void onLayout(boolean changed, int l, int t, int r, int b) {
         place(map, 348, 146, 605, 403);
+        place(currentTime, 22, 670, 132, 40);
         place(fuelContext, 925, 651, 335, 59);
         place(whereAmIPanel, 38, 667, 782, 47);
+        place(mediaControls, 922, 31, 184, 54);
         if (sign == null) return;
         place(sign, 963, 163, 298, 298);
         place(radar, 925, 473, 335, 147);
@@ -397,20 +450,63 @@ final class DrivingDashboardView extends FrameLayout {
     }
 
     private void drawBrand(Canvas canvas) {
-        // Stable BMW/iDrive identity; radio metadata is not available reliably on this unit.
+        // Use the existing brand slot for media metadata only while a track is playing.
         if (brand!=null) {
             canvas.save(); canvas.clipPath(emblemClip);
-            canvas.drawBitmap(brand,brandSource,brandDestination,paint); canvas.restore();
-            paint.setTextAlign(Paint.Align.LEFT); paint.setTextSize(33);
-            paint.setColor(WHITE); paint.setTypeface(Typeface.create("sans-serif",Typeface.BOLD));
-            canvas.drawText("BMW",618,72,paint);
-            float next=618+paint.measureText("BMW")+12;
-            paint.setTypeface(Typeface.create("sans-serif-light",Typeface.ITALIC));
-            canvas.drawText("iDrive",next,72,paint);
+            if (mediaTitle == null) {
+                canvas.drawBitmap(brand,brandSource,brandDestination,paint);
+            } else {
+                if (mediaArtwork != null && !mediaArtwork.isRecycled()) {
+                    canvas.save(); canvas.clipPath(emblemClip);
+                    canvas.drawBitmap(mediaArtwork, null, brandDestination, paint); canvas.restore();
+                } else {
+                    paint.setColor(Color.rgb(6, 20, 33));
+                    canvas.drawCircle(571, 61, 30, paint);
+                    paint.setColor(Color.rgb(71, 175, 232));
+                    paint.setStyle(Paint.Style.STROKE); paint.setStrokeWidth(2f);
+                    canvas.drawCircle(571, 61, 28, paint); paint.setStyle(Paint.Style.FILL);
+                    paint.setTextAlign(Paint.Align.CENTER);
+                    paint.setTextSize(24); paint.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
+                    canvas.drawText("♫", 571, 69, paint);
+                }
+            }
+            canvas.restore();
+            if (mediaTitle == null) {
+                paint.setTextAlign(Paint.Align.LEFT); paint.setTextSize(33);
+                paint.setColor(WHITE); paint.setTypeface(Typeface.create("sans-serif",Typeface.BOLD));
+                canvas.drawText("BMW",618,72,paint);
+                float next=618+paint.measureText("BMW")+12;
+                paint.setTypeface(Typeface.create("sans-serif-light",Typeface.ITALIC));
+                canvas.drawText("iDrive",next,72,paint);
+            } else {
+                canvas.save(); canvas.clipRect(603, 30, 905, 97);
+                paint.setColor(WHITE); paint.setTextAlign(Paint.Align.CENTER);
+                paint.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
+                float titleSize = fitMediaTextSize(mediaTitle, 290, 28, 18);
+                paint.setTextSize(titleSize);
+                canvas.drawText(mediaTitle, 748, 61, paint);
+                String second = mediaArtist == null || mediaArtist.trim().isEmpty()
+                        ? mediaAlbum : mediaArtist;
+                if (second != null && !second.trim().isEmpty()) {
+                    paint.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
+                    paint.setTextSize(fitMediaTextSize(second, 290, 16, 12));
+                    canvas.drawText(second, 748, 84, paint);
+                }
+                canvas.restore();
+            }
         }
         paint.setShader(brandLine); paint.setStrokeWidth(1);
         canvas.drawLine(465,101,925,101,paint); paint.setShader(null);
         text(canvas,"118d  ·  E87",695,125,17,MUTED,false);
+    }
+
+    private float fitMediaTextSize(String text, float maxWidth, float initial, float minimum) {
+        paint.setTextSize(initial);
+        while (initial > minimum && paint.measureText(text) > maxWidth) {
+            initial -= 1f;
+            paint.setTextSize(initial);
+        }
+        return initial;
     }
 
     private float distanceFor(double speed) {

@@ -15,9 +15,17 @@ import java.util.List;
 import java.util.Locale;
 
 public class GpsSpeedProvider implements LocationListener {
+    static final String PHONE_PROVIDER = "phone-gps";
     private static final long MAX_LOCATION_AGE_MS = 15_000L;
     private static final long MAX_SPEED_AGE_MS = 10_000L;
     private static final long MAX_INFERIOR_PROVIDER_HOLD_MS = 12_000L;
+    /** Keep the user-confirmed phone GPS as the active map source; use the radio GPS as backup
+     * only after several seconds without a fresh phone fix, preventing source ping-pong. */
+    // Keep the bridge GPS as the active source for the whole freshness window. A 5 s
+    // handover let the radio's coarse network fix replace a precise phone fix while the
+    // road-limit lookup was still running, which cleared the sign moments after resolving it.
+    private static final long PHONE_PRIMARY_HOLD_MS = MAX_LOCATION_AGE_MS;
+    private static final long PHONE_FIX_MAX_AGE_FOR_HANDOVER_MS = 4_000L;
     /** Reject mock-location jumps and corrupted receiver values for this E87 dashboard. */
     static final double MAX_PLAUSIBLE_SPEED_KMH = 250d;
     static final String DEBUG_PREFERENCES = "ui";
@@ -256,10 +264,15 @@ public class GpsSpeedProvider implements LocationListener {
         } else {
             lastGpsSpeedLocation = null;
             lastGpsSpeedProvider = "";
+            if (PHONE_PROVIDER.equals(accepted.getProvider())) { kmh = null; timestamp = 0L; }
         }
         if (System.currentTimeMillis() - timestamp > MAX_SPEED_AGE_MS) kmh = null;
         routeLogRecorder.onLocation(accepted, freshSpeed(), locationTimestamp);
+        long callbackStarted = SystemClock.elapsedRealtime();
         if(listener!=null) listener.onLocation(new Location(accepted), freshSpeed());
+        AppSessionLog.sampledEvent("gps-delivery-cost", "GPS RENDIMIENTO",
+                "antigüedad_fix_ms=" + ageMs + " · entrega_ms="
+                        + (SystemClock.elapsedRealtime() - callbackStarted), 15_000L);
         logLocationState(accepted, false);
     }
 
@@ -328,6 +341,19 @@ public class GpsSpeedProvider implements LocationListener {
     private boolean shouldAccept(Location candidate, long candidateFixElapsed, long nowElapsed) {
         if (lastLocation == null || !isFresh(lastFixElapsedMs, MAX_LOCATION_AGE_MS)) return true;
         long deltaMs = candidateFixElapsed - lastFixElapsedMs;
+        boolean currentPhone = PHONE_PROVIDER.equals(lastLocation.getProvider());
+        boolean candidatePhone = PHONE_PROVIDER.equals(candidate.getProvider());
+        if (candidatePhone) {
+            // The Bridge validates phone fixes before calling this method. Permit the initial
+            // handover even if the radio's monotonic timestamp is slightly newer; the phone
+            // packet is still fresh and is the preferred position source while connected.
+            if (nowElapsed - candidateFixElapsed > PHONE_FIX_MAX_AGE_FOR_HANDOVER_MS) return false;
+            return !currentPhone || deltaMs > 0L
+                    || candidate.getTime() > lastLocation.getTime();
+        }
+        if (currentPhone && nowElapsed - lastFixElapsedMs < PHONE_PRIMARY_HOLD_MS) {
+            return false;
+        }
         if (deltaMs < -1_000L) return false;
         // Some Android location implementations (and the standard emulator) reuse the same
         // elapsedRealtime value for injected fixes. A newer wall-clock fix from the very same
@@ -343,6 +369,33 @@ public class GpsSpeedProvider implements LocationListener {
         boolean candidateGps = LocationManager.GPS_PROVIDER.equals(candidate.getProvider());
         return preferCandidate(deltaMs, currentGps, candidateGps, currentAccuracy,
                 candidateAccuracy, nowElapsed - lastFixElapsedMs);
+    }
+
+    /** Genuine phone fix in the app's own pipeline, never injected into Android's providers. */
+    void acceptPhoneLocation(org.json.JSONObject data) {
+        double lat = data.optDouble("latitude", Double.NaN);
+        double lon = data.optDouble("longitude", Double.NaN);
+        double accuracy = data.optDouble("accuracyM", Double.NaN);
+        long age = data.optLong("ageMs", -1L);
+        if (!Double.isFinite(lat) || Math.abs(lat) > 90d || !Double.isFinite(lon)
+                || Math.abs(lon) > 180d || !Double.isFinite(accuracy) || accuracy < 0d
+                || accuracy > 40d || age < 0L || age > 3_000L) return;
+        // Phone/radio monotonic clocks have unrelated origins. Rebase the reported age to
+        // this radio, with a conservative allowance for the bounded local HTTP transfer.
+        long radioAge = age + 1_000L;
+        Location fix = new Location(PHONE_PROVIDER);
+        fix.setLatitude(lat); fix.setLongitude(lon); fix.setAccuracy((float) accuracy);
+        fix.setTime(System.currentTimeMillis() - radioAge);
+        fix.setElapsedRealtimeNanos(Math.max(1L, SystemClock.elapsedRealtime() - radioAge) * 1_000_000L);
+        double speed = data.optDouble("speedMps", Double.NaN);
+        if (Double.isFinite(speed) && isPlausibleSpeedKmh(speed * 3.6d)) fix.setSpeed((float) speed);
+        double bearing = data.optDouble("bearing", Double.NaN);
+        if (Double.isFinite(bearing) && bearing >= 0d && bearing < 360d) fix.setBearing((float) bearing);
+        onLocationChanged(fix);
+        AppSessionLog.sampledEvent("phone-gps-receive", "GPS TELÉFONO",
+                "Paquete recibido · precisión_m=" + Math.round(accuracy)
+                        + " · seleccionado=" + (lastLocation != null
+                        && PHONE_PROVIDER.equals(lastLocation.getProvider())), 10_000L);
     }
 
     private static boolean safeEquals(String first, String second) {

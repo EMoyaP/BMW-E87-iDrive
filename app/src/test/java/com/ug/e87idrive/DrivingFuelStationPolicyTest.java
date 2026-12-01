@@ -31,4 +31,10 @@ public class DrivingFuelStationPolicyTest {
         FuelStationProvider.Station far = station("LEJOS", 38.1d, -.5d, 1.50d, 7.01d);
         assertNull(DrivingFuelStationPolicy.select(38d, -.5d, 0f, Arrays.asList(far)));
     }
+
+    @Test public void bearingUsesCompassDegrees() {
+        assertEquals(0f, DrivingFuelStationPolicy.bearingDegrees(38d, -.5d, 39d, -.5d), 0.1f);
+        assertEquals(90f, DrivingFuelStationPolicy.bearingDegrees(38d, -.5d, 38d, .5d), 0.5f);
+        assertEquals(180f, DrivingFuelStationPolicy.bearingDegrees(38d, -.5d, 37d, -.5d), 0.1f);
+    }
 }

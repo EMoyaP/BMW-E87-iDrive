@@ -62,7 +62,7 @@ final class AppReleaseUpdateManager {
             Intent permission=new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,Uri.parse("package:"+context.getPackageName()));permission.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);context.startActivity(permission);return;
         }
         File file=new File(preferences.getString("ready_path",""));
-        Uri uri=new Uri.Builder().scheme("content").authority("com.ug.e87idrive.diagnostic").appendPath(file.getName()).build();
+        Uri uri=new Uri.Builder().scheme("content").authority(context.getPackageName()+".diagnostic").appendPath(file.getName()).build();
         Intent install=new Intent(Intent.ACTION_VIEW).setDataAndType(uri,"application/vnd.android.package-archive")
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_ACTIVITY_NEW_TASK);
         context.startActivity(install);

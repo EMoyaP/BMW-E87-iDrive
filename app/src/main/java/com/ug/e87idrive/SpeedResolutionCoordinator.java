@@ -23,8 +23,14 @@ final class SpeedResolutionCoordinator {
     }
 
     Result resolve(Location location) {
-        if (speedLimits == null) return new Result(null, false);
+        if (speedLimits == null) return new Result(null, false, false,
+                "REPOSITORIO_LOCAL_NO_DISPONIBLE");
         SpeedLimitRepository.Match osm = speedLimits.lookup(location);
+        // The local matcher runs off the UI thread.  During the short interval between a GPS
+        // callback and the worker publication, lookup() may legitimately return null even
+        // though the worker has already matched the same nearby road.  Reuse that precise,
+        // recent match so the enlarged driving sign reflects the route continuously.
+        if (osm == null) osm = speedLimits.recentCachedMatch(location);
         long fixToken = fixToken(location);
         boolean newFix = fixToken != lastObservedFixToken;
         if (newFix) lastObservedFixToken = fixToken;
@@ -41,9 +47,13 @@ final class SpeedResolutionCoordinator {
         // DGT can therefore refine it immediately; a DGT point on an advisory-only road waits
         // for the same road to be seen twice before becoming a legal displayed limit.
         boolean roadConfirmed = osm != null && (osm.exact || observedRoadFixes >= 2);
+        String fallbackReason = osm == null ? "SIN_COINCIDENCIA_LOCAL"
+                : roadConfirmed ? "VÍA_LOCAL_CONFIRMADA_SIN_FUENTE_DE_LÍMITE"
+                : "VÍA_LOCAL_AÚN_NO_CONFIRMADA";
         if (dgtSpeeds != null) {
             DgtSpeedRepository.Match dgt = roadConfirmed ? dgtSpeeds.lookup(location, osm) : null;
-            if (dgt != null) return new Result(dgt.asSpeedMatch(osm), true, false);
+            if (dgt != null) return new Result(dgt.asSpeedMatch(osm), true, false,
+                    "DGT_EN_VÍA_CONFIRMADA");
         }
         // Ask/use TomTom for a road where no exact local limit is known, including when
         // the offline road layer has no matching segment at all. A confident TomTom snap
@@ -59,17 +69,20 @@ final class SpeedResolutionCoordinator {
                                     + tomTom.limitKmh + " km/h · " + roadKey(osm)
                                     + " · se usa TomTom con confianza alta",
                             30L * 60L * 1_000L);
-                    return new Result(tomTom, false, true);
+                    return new Result(tomTom, false, true,
+                            "CONFLICTO_OSM_TOMTOM_MISMA_VÍA_TOMTOM_ALTA_CONFIANZA");
                 }
             }
             // A connected TomTom sign value may correct stale/directionally wrong OSM only
             // when its snapped road identity matches. Otherwise keep the exact local value.
-            return new Result(osm, false, false);
+            return new Result(osm, false, false, tomTom == null
+                    ? "OSM_EXACTO_TOMTOM_NO_COINCIDE_EN_VÍA"
+                    : "OSM_EXACTO_COINCIDE_CON_TOMTOM");
         }
         if (tomTom != null) {
-            return new Result(tomTom, false, true);
+            return new Result(tomTom, false, true, "TOMTOM_VÍA_Y_LÍMITE_CONFIRMADOS");
         }
-        return new Result(osm, false, false);
+        return new Result(osm, false, false, fallbackReason);
     }
 
     private static boolean sameRoad(SpeedLimitRepository.Match osm,
@@ -103,15 +116,21 @@ final class SpeedResolutionCoordinator {
         final SpeedLimitRepository.Match match;
         final boolean dgt;
         final boolean tomTom;
+        final String reason;
 
         Result(SpeedLimitRepository.Match match, boolean dgt) {
-            this(match, dgt, false);
+            this(match, dgt, false, "");
         }
 
         Result(SpeedLimitRepository.Match match, boolean dgt, boolean tomTom) {
+            this(match, dgt, tomTom, "");
+        }
+
+        Result(SpeedLimitRepository.Match match, boolean dgt, boolean tomTom, String reason) {
             this.match = match;
             this.dgt = dgt;
             this.tomTom = tomTom;
+            this.reason = reason == null ? "" : reason;
         }
     }
 }

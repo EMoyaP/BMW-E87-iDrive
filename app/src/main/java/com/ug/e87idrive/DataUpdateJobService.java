@@ -67,12 +67,13 @@ public final class DataUpdateJobService extends JobService {
             }
 
             @Override public void finish(int index, boolean success, String message) {
-                UpdateProgressStore.progress(DataUpdateJobService.this, operation, message);
+                UpdateProgressStore.progress(DataUpdateJobService.this, operation,
+                        (success ? "OK · " : "ERROR · ") + message);
             }
 
-            @Override public void complete() {
+            @Override public void complete(boolean success, String summary) {
                 DataUpdateJobService.this.finish(parameters, operation,
-                        "Actualización recuperada y terminada", true);
+                        "Recuperación finalizada · " + summary, success);
             }
         };
     }
@@ -80,7 +81,9 @@ public final class DataUpdateJobService extends JobService {
     private synchronized void finish(JobParameters parameters, String operation, String message,
                                      boolean success) {
         UpdateProgressStore.finish(this, operation, message);
-        BackgroundUpdateScheduler.cancel(this);
+        // Keep the persisted job alive on failure so JobScheduler can apply its backoff and
+        // retry policy. Cancelling it here first would remove the very job we need to retry.
+        if (success) BackgroundUpdateScheduler.cancel(this);
         closeRepositories();
         AppSessionLog.event("ACTUALIZACIÓN", message + " · " + operation);
         if (parameters != null && !stopped) jobFinished(parameters, !success);
@@ -107,7 +110,14 @@ public final class DataUpdateJobService extends JobService {
         Location location = new Location("background-update");
         location.setLatitude(extras.getDouble(BackgroundUpdateScheduler.EXTRA_LATITUDE));
         location.setLongitude(extras.getDouble(BackgroundUpdateScheduler.EXTRA_LONGITUDE));
-        location.setTime(System.currentTimeMillis());
+        long fixTime = extras.getLong(BackgroundUpdateScheduler.EXTRA_LOCATION_TIME, 0L);
+        if (fixTime <= 0L) return null;
+        location.setTime(fixTime);
+        double accuracy = extras.getDouble(BackgroundUpdateScheduler.EXTRA_LOCATION_ACCURACY, -1d);
+        if (Double.isFinite(accuracy) && accuracy >= 0d && accuracy <= Float.MAX_VALUE) {
+            location.setAccuracy((float) accuracy);
+        }
+        if (!LastKnownLocationStore.isFreshFix(location)) return null;
         location.setElapsedRealtimeNanos(android.os.SystemClock.elapsedRealtimeNanos());
         return location;
     }

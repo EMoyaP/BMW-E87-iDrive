@@ -694,7 +694,10 @@ final class DgtSpeedRepository {
 
     private static final class Database extends SQLiteOpenHelper {
         private static final String NAME = "e87_dgt_speed.db";
-        Database(Context context) { super(context, NAME, null, 1); }
+        Database(Context context) {
+            super(context, NAME, null, 1);
+            setWriteAheadLoggingEnabled(true);
+        }
         @Override public void onCreate(SQLiteDatabase db) {
             db.execSQL("CREATE TABLE dgt_speed_limits (id TEXT PRIMARY KEY, provider_id TEXT NOT NULL, "
                     + "status TEXT NOT NULL, road_ref TEXT NOT NULL, direction TEXT NOT NULL, "

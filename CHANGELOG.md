@@ -1,5 +1,67 @@
 # CHANGELOG
 
+## 2.0.37 — 01/12/2026
+
+- Conserva durante un intervalo breve la última coincidencia válida de carretera cuando la resolución asíncrona recibe una lectura GPS precisa pero transitoriamente vacía; no se reutiliza tras un cambio de proveedor, rumbo o posición incompatible.
+- Añade trazabilidad de las semillas DGT empaquetadas con fecha, origen, tamaño y SHA-256 para separar datos de red de los respaldos offline.
+- Refuerza el diagnóstico pasivo de GPS, carretera, multimedia y fuentes OEM sin enviar tramas CAN, escribir UART ni modificar ajustes de la radio.
+- Incluye documentación y utilidades de QA para repetición de ruta, manifiesto de semillas y prueba de sensores. La comprobación física en carretera sigue pendiente.
+
+## 2.0.36 — 24/11/2026
+
+- Si la autonomía válida baja de 150 km, muestra una ventana de selección de gasolinera al iniciar iDrive o al cruzar el umbral.
+- Ofrece la estación diésel más barata y la más cercana con precio y distancia; abre en Google Maps la ruta elegida o permite cancelar.
+- Espera hasta ocho segundos a que haya ubicación/precios y desactiva las opciones sin destino válido.
+
+## 2.0.35 — 24/11/2026
+
+- Aumenta el reloj del modo conducción a 25 sp y amplía su espacio para que se lea mejor.
+
+## 2.0.34 — 24/11/2026
+
+- Añade un reloj local de 24 horas en la esquina inferior izquierda del modo conducción.
+- Mantiene unos segundos la recomendación S-7 al detenerse si una deriva GPS precisa deja temporalmente de identificar la vía; se descarta al detectar movimiento, cambio de GPS o un límite legal.
+- Agranda el botón para alternar entre conducción y reposo a 52 dp y mejora su zona táctil.
+
+## 2.0.33 — 24/11/2026
+
+- Mantiene el GPS reciente del móvil como fuente preferida para evitar alternancias con el receptor de la radio.
+- Si el Bridge deja de enviar ubicaciones, el GPS de la radio vuelve a aceptarse como respaldo.
+
+## 2.0.32 — 21/11/2026
+
+- La selección de vía exige dos coincidencias consecutivas antes de cambiar a otra recomendación, para evitar destellos de velocidad aconsejada en cruces.
+- La búsqueda local y el ajuste visual del mapa usan un radio ligado a la precisión GPS, con un margen cartográfico acotado.
+- Al completar la consulta asíncrona de vía se refrescan el límite y el nombre en pantalla.
+- Se publica la posición y resultado de carretera como una sola lectura coherente; el caché no se reutiliza al cambiar de proveedor, rumbo o con un salto mayor que la incertidumbre GPS.
+- El GPS del móvil mantiene prioridad mientras recibe posiciones recientes; el GPS de la radio queda como respaldo tras perder el Bridge.
+
+## 2.0.31 — 20/11/2026
+
+- Botones anterior, reproducir/pausar y siguiente a la derecha del título en conducción.
+- Bridge 1.4 ejecuta las órdenes mediante la sesión multimedia del móvil; las órdenes caducan tras ocho segundos.
+- El endpoint local de estado informa de la fuente GPS seleccionada, precisión y antigüedad, sin consultar el diagnóstico GNSS defectuoso de la radio.
+
+## 2.0.30 — 20/11/2026
+
+- Bridge 1.3 comparte posiciones reales del teléfono por la red local con permiso de ubicación y servicio visible.
+- iDrive acepta posiciones recientes y precisas del teléfono como fuente alternativa, sin inyectarlas en Android ni modificar el receptor de la radio.
+
+## 2.0.29 — 20/11/2026
+
+- Une las antiguas tarjetas de teléfono y reproducción en un reproductor más ancho en reposo.
+- Carátula de 144 dp, artista de 20 sp y título de 24 sp con dos líneas; álbum, progreso y tiempo restante más legibles.
+- Sin música conserva la tarjeta con un estado de espera; se elimina la tarjeta independiente del móvil.
+
+## 2.0.28 — 18/11/2026
+
+- Reutiliza la ventana de geometría OSM en memoria y la proyección del coche entre repintados.
+- Agrupa cargas del mapa y conserva la ventana anterior si una lectura transitoria devuelve vacío cerca del vehículo.
+- Resuelve consultas OSM fuera del hilo de interfaz y elimina llamadas duplicadas al matcher desde el mapa.
+- Registra coste de consulta de mapa y antigüedad/entrega de posiciones GPS.
+- Bridge 1.2: Wi-Fi explícita sin exigir Internet, descubrimiento por subred/puerta de enlace, detección de conexión y logs de recepción.
+- La validación en carretera de estas correcciones queda pendiente.
+
 ## 2.0.25 — 15/11/2026
 
 - El mapa ya no descarta las consultas de calles durante la importación inicial de semillas; la

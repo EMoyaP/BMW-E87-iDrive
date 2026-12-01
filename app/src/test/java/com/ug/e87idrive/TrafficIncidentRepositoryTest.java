@@ -24,11 +24,15 @@ public class TrafficIncidentRepositoryTest {
         TrafficIncidentRepository.Classification value =
                 TrafficIncidentRepository.classify("vehicleObstruction vehicleOnFire");
         assertNotNull(value);
-        assertEquals("INCIDENCIA EN LA VÍA", value.title);
+        assertEquals("VEHÍCULO INCENDIADO", value.title);
     }
 
-    @Test public void ignoresUnrelatedRoadworks() {
-        assertNull(TrafficIncidentRepository.classify("roadMaintenance roadworks"));
+    @Test public void classifiesRoadMaintenanceAsRoadworks() {
+        TrafficIncidentRepository.Classification value =
+                TrafficIncidentRepository.classify("roadMaintenance roadworks");
+        assertNotNull(value);
+        assertEquals(TrafficIncidentRepository.AMBER, value.severity);
+        assertEquals("OBRAS EN LA VÍA", value.title);
     }
 
     @Test public void parsesTomTomJamAndConvertsGeoJsonLongitudeLatitude() throws Exception {
@@ -41,7 +45,7 @@ public class TrafficIncidentRepositoryTest {
         assertEquals(1,values.size());
         TrafficIncidentRepository.Incident value=values.get(0);
         assertEquals("TOMTOM",value.source);
-        assertEquals(TrafficIncidentRepository.AMBER,value.severity);
+        assertEquals(TrafficIncidentRepository.RED,value.severity);
         assertEquals(38.27d,value.points[0],0.000001d);
         assertEquals(-0.68d,value.points[1],0.000001d);
         assertEquals("EL-20",value.road);

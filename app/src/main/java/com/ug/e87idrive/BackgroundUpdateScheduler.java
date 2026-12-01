@@ -14,6 +14,8 @@ final class BackgroundUpdateScheduler {
     static final String EXTRA_HAS_LOCATION = "has_location";
     static final String EXTRA_LATITUDE = "latitude";
     static final String EXTRA_LONGITUDE = "longitude";
+    static final String EXTRA_LOCATION_TIME = "location_time";
+    static final String EXTRA_LOCATION_ACCURACY = "location_accuracy";
 
     private BackgroundUpdateScheduler() { }
 
@@ -21,11 +23,16 @@ final class BackgroundUpdateScheduler {
         try {
             PersistableBundle extras = new PersistableBundle();
             extras.putString(EXTRA_OPERATION, operation == null ? "" : operation);
-            if (location != null && Double.isFinite(location.getLatitude())
+            if (LastKnownLocationStore.isFreshFix(location)
+                    && Double.isFinite(location.getLatitude())
                     && Double.isFinite(location.getLongitude())) {
                 extras.putBoolean(EXTRA_HAS_LOCATION, true);
                 extras.putDouble(EXTRA_LATITUDE, location.getLatitude());
                 extras.putDouble(EXTRA_LONGITUDE, location.getLongitude());
+                extras.putLong(EXTRA_LOCATION_TIME, location.getTime());
+                if (location.hasAccuracy() && Float.isFinite(location.getAccuracy())) {
+                    extras.putDouble(EXTRA_LOCATION_ACCURACY, location.getAccuracy());
+                }
             }
             JobInfo job = new JobInfo.Builder(JOB_ID,
                     new ComponentName(context, DataUpdateJobService.class))

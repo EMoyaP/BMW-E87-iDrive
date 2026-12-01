@@ -541,7 +541,10 @@ final class InviveRepository {
 
     private static final class Database extends SQLiteOpenHelper {
         private static final String NAME = "e87_dgt_invive.db";
-        Database(Context context) { super(context, NAME, null, 1); }
+        Database(Context context) {
+            super(context, NAME, null, 1);
+            setWriteAheadLoggingEnabled(true);
+        }
         @Override public void onCreate(SQLiteDatabase db) {
             db.execSQL("CREATE TABLE invive (id TEXT PRIMARY KEY, province TEXT NOT NULL, road TEXT NOT NULL, "
                     + "direction TEXT NOT NULL, lat_a REAL NOT NULL, lon_a REAL NOT NULL, lat_b REAL NOT NULL, "

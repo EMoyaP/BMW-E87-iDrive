@@ -188,9 +188,9 @@ The project is written in Java with Android framework APIs. It has no runtime th
 
 ## Project status
 
-Current version: **1.25.2**.
+Current working-tree version: **2.0.37** (versionCode **117**).
 
-The APK has been installed and exercised as a normal application on the reference radio. GPS speed, fuel stations, local map limits, local DGT fixed/section-camera matching, INVIVE watch zones, static OEM shortcuts, USB diagnostics and selected trip-computer values work within their verified boundary. Version 1.25.2 keeps official OSM, fuel, DGT-camera, DGT-limit and INVIVE updates, while converting the RadarDroid `TYPE=1` complement into a static seed of 1,297 fixed cameras with no accounts, tokens or third-party downloads. With a confirmed trajectory, the camera card and first warning start at 600 m, there is one reminder at 300 m, and a camera takes visual priority over INVIVE. DGT data wins only after road, geometry and direction matching; OSM follows, and the blue class-based sign remains the final visual fallback. The emulator route QA validates the GPS replay, the 581/293 m camera panels and both INVIVE phases; CAN, Android Auto, Bluetooth PAN and the physical radio's audio output remain hardware-dependent validations. Android's configured geocoder may receive the current coordinate to complete the optional locality shown by `WHERE I AM`; road/province fallback remains local when that service is unavailable.
+The historic field-validation notes below describe version 1.25.2, not this working-tree build. Current changes have passed JVM tests, lint, offline route analysis and an Android 11 emulator replay; the physical radio still needs a separate drive to validate its OEM services and GPS behavior. The app keeps map limits and downloaded datasets local during driving; connected DGT/TomTom feeds, static road knowledge, camera direction and live incident matching are still bounded by source coverage and device connectivity. Android Auto, Bluetooth PAN and CAN semantics remain hardware-dependent.
 
 Hardware-dependent items that remain deliberately unclaimed as universal:
 

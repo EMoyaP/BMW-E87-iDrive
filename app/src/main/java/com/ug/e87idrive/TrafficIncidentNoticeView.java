@@ -32,7 +32,10 @@ final class TrafficIncidentNoticeView extends View {
         paint.setColor(Color.WHITE);paint.setTextSize(18);canvas.drawText(alert.incident.road,60,55,paint);
         paint.setTextSize(25);canvas.drawText(distance(alert.distanceMeters),60,87,paint);
         paint.setColor(Color.rgb(159,183,201));paint.setTextSize(12);
-        String detail=alert.incident.source+" · EN DIRECTO"
+        long ageMs=Math.max(0L,System.currentTimeMillis()-alert.incident.fetchedAt);
+        String age=ageMs<60_000L?"hace <1 min":String.format(Locale.getDefault(),
+                "hace %d min",ageMs/60_000L);
+        String detail=alert.incident.source+" · "+age
                 +(alert.incident.detail.isEmpty()?"":" · "+alert.incident.detail);
         canvas.drawText(fit(detail,Math.max(20f,w-70f),paint),60,111,paint);
     }

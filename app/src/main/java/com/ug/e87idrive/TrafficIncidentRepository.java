@@ -66,20 +66,21 @@ final class TrafficIncidentRepository {
         final String id, title, road, detail, source;
         final int severity;
         final double[] points;
-        final long validUntil;
+        final long fetchedAt, validUntil;
         final int delaySeconds;
         final double lengthMeters;
         final int magnitude;
         Incident(String id, String title, String road, String detail, String source,
-                 int severity, double[] points, long validUntil) {
-            this(id, title, road, detail, source, severity, points, validUntil, 0, 0d, 0);
+                 int severity, double[] points, long fetchedAt, long validUntil) {
+            this(id, title, road, detail, source, severity, points, fetchedAt, validUntil,
+                    0, 0d, 0);
         }
         Incident(String id, String title, String road, String detail, String source,
-                 int severity, double[] points, long validUntil, int delaySeconds,
+                 int severity, double[] points, long fetchedAt, long validUntil, int delaySeconds,
                  double lengthMeters, int magnitude) {
             this.id=id; this.title=title; this.road=road; this.detail=detail;
             this.source=source; this.severity=severity; this.points=points;
-            this.validUntil=validUntil;
+            this.fetchedAt=fetchedAt; this.validUntil=validUntil;
             this.delaySeconds=Math.max(0,delaySeconds);this.lengthMeters=Math.max(0d,lengthMeters);
             this.magnitude=Math.max(0,magnitude);
         }
@@ -287,7 +288,7 @@ final class TrafficIncidentRepository {
             if(connection.getResponseCode()!=200)throw new IOException("HTTP "+connection.getResponseCode());
             ArrayList<Incident> parsed;
             try(InputStream input=new LimitedInputStream(connection.getInputStream(),MAX_BYTES)){
-                parsed=parse(input,requestedAt);
+                parsed=parse(input,System.currentTimeMillis());
             }
             parsed=withinRadius(parsed,requestedLocation,50_000d);
             dgtIncidents=Collections.unmodifiableList(parsed);
@@ -330,7 +331,8 @@ final class TrafficIncidentRepository {
             connection.setRequestProperty("User-Agent","BMW-E87-iDrive/1.28 (TomTom Traffic)");
             int status=connection.getResponseCode();if(status!=200)throw new IOException("HTTP "+status);
             String json=readText(connection.getInputStream(),2*1024*1024);
-            ArrayList<Incident> parsed=withinRadius(parseTomTom(json,requestedAt),center,50_000d);
+            ArrayList<Incident> parsed=withinRadius(
+                    parseTomTom(json,System.currentTimeMillis()),center,50_000d);
             tomTomIncidents=Collections.unmodifiableList(parsed);
             lastTomTomSuccess=System.currentTimeMillis();
             tomTomPreferences.edit().putLong("last_success",lastTomTomSuccess).apply();
@@ -415,7 +417,8 @@ final class TrafficIncidentRepository {
                 detail=detail.isEmpty()?delayLabel:detail+" · "+delayLabel;}
             String id=properties.optString("id","tomtom-"+i);
             result.add(new Incident(id,classification.title,road,detail,"TOMTOM",
-                    classification.severity,points,fetchedAt+15L*60L*1000L,delay,length,magnitude));
+                    classification.severity,points,fetchedAt,
+                    fetchedAt+15L*60L*1000L,delay,length,magnitude));
         }
         return result;
     }
@@ -497,7 +500,8 @@ final class TrafficIncidentRepository {
             if(type==null)return null;
             double[] points=new double[coordinates.size()];for(int i=0;i<points.length;i++)points[i]=coordinates.get(i);
             return new Incident(id,type.title,road.isEmpty()?"VÍA SIN REFERENCIA":road,
-                    municipality,"DGT",type.severity,points,fetchedAt+LIVE_GRACE_MS);
+                    municipality,"DGT",type.severity,points,fetchedAt,
+                    fetchedAt+LIVE_GRACE_MS);
         }
     }
 

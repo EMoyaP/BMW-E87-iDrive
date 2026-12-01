@@ -406,7 +406,10 @@ final class TomTomRoadDataRepository implements AutoCloseable {
         private static final String NAME = "e87_tomtom_static_roads.db";
         private static final int VERSION = 2;
 
-        StaticRoadCache(Context context) { super(context, NAME, null, VERSION); }
+        StaticRoadCache(Context context) {
+            super(context, NAME, null, VERSION);
+            setWriteAheadLoggingEnabled(true);
+        }
 
         @Override public void onCreate(SQLiteDatabase db) {
             db.execSQL("CREATE TABLE roads (segment_key TEXT PRIMARY KEY, latitude REAL NOT NULL, "

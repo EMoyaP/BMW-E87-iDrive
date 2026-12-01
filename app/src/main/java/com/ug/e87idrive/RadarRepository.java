@@ -1151,7 +1151,10 @@ final class RadarRepository {
 
     private static final class Database extends SQLiteOpenHelper {
         private static final String NAME = "e87_dgt_radars.db";
-        Database(Context context) { super(context, NAME, null, 3); }
+        Database(Context context) {
+            super(context, NAME, null, 3);
+            setWriteAheadLoggingEnabled(true);
+        }
         @Override public void onCreate(SQLiteDatabase db) {
             db.execSQL("CREATE TABLE radars (id TEXT PRIMARY KEY, type TEXT NOT NULL, road TEXT NOT NULL, "
                     + "direction TEXT NOT NULL, points TEXT NOT NULL, province TEXT NOT NULL, source TEXT NOT NULL, updated_at INTEGER NOT NULL, "

@@ -39,6 +39,7 @@ final class GitDataBundleUpdater {
     /** The immediate and periodic Android jobs may become eligible at the same time. Keep their
      * shared staging directory and the transactional SQLite activation strictly single-writer. */
     private static final Object INSTALL_LOCK = new Object();
+    private static volatile boolean activationInProgress;
     private final Context context;
     private final SharedPreferences preferences;
 
@@ -46,6 +47,8 @@ final class GitDataBundleUpdater {
         this.context = context.getApplicationContext();
         preferences = this.context.getSharedPreferences("e87_git_data_bundle", Context.MODE_PRIVATE);
     }
+
+    static boolean isActivationInProgress() { return activationInProgress; }
 
     Result checkAndInstall(SpeedLimitRepository speedLimits, RadarRepository radars,
                            DgtSpeedRepository dgtSpeeds, InviveRepository invive,
@@ -59,14 +62,25 @@ final class GitDataBundleUpdater {
                                          DgtSpeedRepository dgtSpeeds, InviveRepository invive,
                                          Progress progress) {
         File staging = new File(context.getCacheDir(), "e87-data-bundle-staging");
+        String version = "";
+        String phase = "consultando el paquete";
         try {
+            String pendingVersion = preferences.getString("pending_version", "");
+            if (!pendingVersion.isEmpty()) {
+                AppSessionLog.event("DATOS GIT", "Se reanudará paquete parcial "
+                        + pendingVersion + " desde cero");
+            }
             progress.update(5, "Consultando publicaciones de datos…");
             JSONArray releases = new JSONArray(readText(RELEASES, MAX_MANIFEST_BYTES));
             JSONObject release = latestDataRelease(releases);
-            if (release == null) return new Result(true, false, "Sin paquete Git publicado");
-            String version = release.optString("tag_name", "");
+            if (release == null) {
+                AppSessionLog.event("DATOS GIT", "Comprobación correcta · no hay paquete data-v publicado");
+                return new Result(true, false, "Sin paquete Git publicado");
+            }
+            version = release.optString("tag_name", "");
             if (version.equals(preferences.getString("installed_version", ""))
                     && preferences.getInt("installer_revision", 0) >= INSTALLER_REVISION) {
+                AppSessionLog.event("DATOS GIT", version + " · ya instalada; no requiere descarga");
                 return new Result(true, false, "Cartografía Git ya actualizada");
             }
             Map<String, String> assets = releaseAssets(release.optJSONArray("assets"));
@@ -128,35 +142,58 @@ final class GitDataBundleUpdater {
                     || dgtSpeeds == null || invive == null) {
                 throw new IOException("El paquete no incluye todas las capas OSM/DGT/Lufop");
             }
+            phase = "validado; preparando capas";
+            pending(version, phase);
+            activationInProgress = true;
+            AppSessionLog.event("DATOS GIT", "Activación por capas · cada SQLite conserva su transacción "
+                    + "y el mapa sigue leyendo el último snapshot confirmado");
             progress.update(78, "Validando e instalando carreteras…");
             SpeedLimitRepository.UpdateResult installed = speedLimits.installBundleRoadSeeds(
                     provincial, expectedRows, System.currentTimeMillis());
             if (!installed.success) throw new IOException(installed.message);
+            phase = "carreteras OSM instaladas";
+            pending(version, phase);
             progress.update(86, "Sustituyendo radares OSM, DGT y Lufop…");
             if (!radars.installGitRadarBundle(osmRadars, lufopFile, expectedLufopRecords,
                     dgtRadarFile, System.currentTimeMillis())) {
                 throw new IOException("No se pudo activar la base de radares del paquete");
             }
+            phase = "radares instalados";
+            pending(version, phase);
             progress.update(90, "Fusionando límites DGT…");
             DgtSpeedRepository.UpdateResult dgtResult = dgtSpeeds.installGitBundle(dgtSpeedFile);
             if (!dgtResult.success) throw new IOException(dgtResult.message);
+            phase = "límites DGT instalados";
+            pending(version, phase);
             progress.update(94, "Sustituyendo zonas INVIVE…");
             if (!invive.installGitBundle(inviveFile)) {
                 throw new IOException("No se pudo activar la base INVIVE del paquete");
             }
+            phase = "paquete completo";
             preferences.edit().putString("installed_version", version)
                     .putInt("installer_revision", INSTALLER_REVISION)
-                    .putLong("installed_at", System.currentTimeMillis()).apply();
+                    .putLong("installed_at", System.currentTimeMillis())
+                    .remove("pending_version").remove("pending_phase").commit();
+            AppSessionLog.event("DATOS GIT", version + " · paquete completo");
             progress.update(100, installed.message);
             deleteTree(staging);
             return new Result(true, true, installed.message);
         } catch (Exception error) {
             deleteTree(staging);
+            if (!version.isEmpty()) pending(version, phase);
             AppSessionLog.event("DATOS GIT", "Actualización conservadora fallida · "
-                    + error.getMessage());
+                    + phase + " · " + error.getMessage());
             return new Result(false, false, "Pendiente de reintento: "
                     + error.getClass().getSimpleName());
+        } finally {
+            activationInProgress = false;
         }
+    }
+
+    private void pending(String version, String phase) {
+        preferences.edit().putString("pending_version", version)
+                .putString("pending_phase", phase).commit();
+        AppSessionLog.event("DATOS GIT", version + " · " + phase);
     }
 
     private static JSONObject latestDataRelease(JSONArray releases) {

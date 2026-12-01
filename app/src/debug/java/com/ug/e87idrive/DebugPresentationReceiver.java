@@ -37,20 +37,30 @@ public final class DebugPresentationReceiver extends BroadcastReceiver {
             }
             manager.setTestProviderEnabled(LocationManager.GPS_PROVIDER, true);
             Location fix = new Location(LocationManager.GPS_PROVIDER);
-            fix.setLatitude(intent.getDoubleExtra("latitude", 0d));
-            fix.setLongitude(intent.getDoubleExtra("longitude", 0d));
-            fix.setAccuracy((float) intent.getDoubleExtra("accuracy", 4d));
-            fix.setSpeed((float) (intent.getDoubleExtra("speed_kmh", 0d) / 3.6d));
-            fix.setBearing((float) intent.getDoubleExtra("bearing", 0d));
+            fix.setLatitude(numberExtra(intent, "latitude", 0d));
+            fix.setLongitude(numberExtra(intent, "longitude", 0d));
+            // Beat a more precise emulator/network fix so the app's normal provider-quality
+            // filter accepts route replay points after a prior simulated stop.
+            fix.setAccuracy((float) numberExtra(intent, "accuracy", 1d));
+            fix.setSpeed((float) (numberExtra(intent, "speed_kmh", 0d) / 3.6d));
+            fix.setBearing((float) numberExtra(intent, "bearing", 0d));
             fix.setTime(System.currentTimeMillis());
             // Leave a small margin for emulator/provider clock rounding during validation.
             fix.setElapsedRealtimeNanos(Math.max(1L,SystemClock.elapsedRealtimeNanos()-100_000_000L));
             manager.setTestProviderLocation(LocationManager.GPS_PROVIDER, fix);
         } catch (SecurityException ignored) {
-            // adb did not grant mock-location; production behaviour remains untouched.
+            android.util.Log.e("DebugPresentation", "Mock location no autorizado; selecciona "
+                    + "BMW iDrive debug en las opciones de ubicación simulada", ignored);
         } catch (IllegalArgumentException rejectedFix) {
             android.util.Log.w("DebugPresentation", "Mock GPS fix rejected", rejectedFix);
         }
+    }
+
+    private static double numberExtra(Intent intent, String key, double fallback) {
+        android.os.Bundle extras = intent.getExtras();
+        if (extras == null) return fallback;
+        Object value = extras.get(key);
+        return value instanceof Number ? ((Number) value).doubleValue() : fallback;
     }
 
     /**
